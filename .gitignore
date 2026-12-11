@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+# Google Drive
+*.gdoc
+*.gsheet
+*.gslides
+Icon?
+# Entorno y dependencias
+.env
+.env.*
+node_modules/
+.vercel/
