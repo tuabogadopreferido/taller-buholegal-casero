@@ -1,7 +1,9 @@
 -- =====================================================================
 -- Lawgic Amparo · pruebas del esquema
--- Uso:  createdb amparo_prueba
---       psql -d amparo_prueba -v ON_ERROR_STOP=1 -f db/schema.sql -f db/pruebas.sql
+-- Uso (PostgreSQL local, sin Supabase):
+--   createdb amparo_prueba
+--   psql -d amparo_prueba -v ON_ERROR_STOP=1 -f db/auth_local.sql \
+--        -f supabase/migrations/20261210120000_esquema.sql -f db/pruebas.sql
 -- Cada bloque ASSERT detiene el script si una regla no se cumple. Datos ficticios.
 -- =====================================================================
 \set ON_ERROR_STOP 1
@@ -10,20 +12,22 @@
 -- ---------------------------------------------------------------------
 -- Escenario (como dueño de la base)
 -- ---------------------------------------------------------------------
-INSERT INTO circuitos VALUES (1, 'Primer Circuito', 'Ciudad de México'), (3, 'Tercer Circuito', 'Jalisco');
+GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
+INSERT INTO circuitos VALUES (1, 'Primer Circuito', 'Ciudad de México'), (3, 'Tercer Circuito', 'Jalisco') ON CONFLICT DO NOTHING;
 INSERT INTO organos (id, circuito_id, tipo, nombre) VALUES
- (10, 1, 'juzgado_distrito',   'Juzgado Tercero de Distrito en Materia Administrativa en la Ciudad de México'),
- (20, 3, 'juzgado_distrito',   'Juzgado Primero de Distrito en Materia Administrativa y de Trabajo en el Estado de Jalisco'),
- (30, 1, 'tribunal_colegiado', 'Primer Tribunal Colegiado en Materia Administrativa del Primer Circuito');
+ (900010, 1, 'juzgado_distrito',   'Juzgado Tercero de Distrito en Materia Administrativa en la Ciudad de México'),
+ (900020, 3, 'juzgado_distrito',   'Juzgado Primero de Distrito en Materia Administrativa y de Trabajo en el Estado de Jalisco'),
+ (900030, 1, 'tribunal_colegiado', 'Primer Tribunal Colegiado en Materia Administrativa del Primer Circuito');
 
 INSERT INTO despachos (id, nombre, slug, limite_expedientes) VALUES
  ('d1000000-0000-0000-0000-000000000001', 'Robles y Estrada', 'robles-estrada', NULL),
  ('d2000000-0000-0000-0000-000000000002', 'Otro Despacho',    'otro',           2);
-INSERT INTO usuarios (id, nombre_usuario, email, nombre) VALUES
- ('a1000000-0000-0000-0000-000000000001', 'ana.robles',  'ana@ejemplo.mx',     'Ana, administradora D1'),
- ('b1000000-0000-0000-0000-000000000001', 'mariana.ruiz','mariana@ejemplo.mx', 'Mariana, abogada D1'),
- ('c1000000-0000-0000-0000-000000000001', 'luis.pena',   'luis@ejemplo.mx',    'Luis, consulta D1'),
- ('a2000000-0000-0000-0000-000000000002', 'pedro.otro',  'pedro@otro.mx',      'Pedro, administrador D2');
+-- Registro en Supabase Auth: el disparador crea el usuario y su despacho personal.
+INSERT INTO auth.users (id, email, raw_user_meta_data) VALUES
+ ('a1000000-0000-0000-0000-000000000001', 'ana@ejemplo.mx',     '{"nombre": "Ana, administradora D1"}'),
+ ('b1000000-0000-0000-0000-000000000001', 'mariana@ejemplo.mx', '{"nombre": "Mariana, abogada D1"}'),
+ ('c1000000-0000-0000-0000-000000000001', 'luis@ejemplo.mx',    '{"nombre": "Luis, consulta D1"}'),
+ ('a2000000-0000-0000-0000-000000000002', 'pedro@otro.mx',      '{"nombre": "Pedro, administrador D2"}');
 INSERT INTO membresias (despacho_id, usuario_id, rol, alcance) VALUES
  ('d1000000-0000-0000-0000-000000000001', 'a1000000-0000-0000-0000-000000000001', 'administrador', 'toda'),
  ('d1000000-0000-0000-0000-000000000001', 'b1000000-0000-0000-0000-000000000001', 'abogado',       'asignados'),
@@ -32,14 +36,14 @@ INSERT INTO membresias (despacho_id, usuario_id, rol, alcance) VALUES
 
 -- Altas hechas por los usuarios, a través de la app
 \o /dev/null
-BEGIN; SET LOCAL ROLE app_usuario; SET LOCAL app.usuario_id = 'a1000000-0000-0000-0000-000000000001';
-SELECT alta_expediente('d1000000-0000-0000-0000-000000000001', 10, 'amparo_indirecto', '1418/2026', 'Altamira · clausura', NULL, NULL, 'Grupo Altamira, S.A. de C.V.');
-SELECT alta_expediente('d1000000-0000-0000-0000-000000000001', 20, 'amparo_indirecto', '734/2026',  'Chapalita · uso de suelo', NULL, 'b1000000-0000-0000-0000-000000000001', 'Colonos de Chapalita, A.C.');
-SELECT alta_expediente('d1000000-0000-0000-0000-000000000001', 30, 'amparo_revision',  '339/2026',  'Altamira · revisión');
+BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claims = '{"sub": "a1000000-0000-0000-0000-000000000001"}';
+SELECT alta_expediente('d1000000-0000-0000-0000-000000000001', 900010, 'amparo_indirecto', '1418/2026', 'Altamira · clausura', NULL, NULL, 'Grupo Altamira, S.A. de C.V.');
+SELECT alta_expediente('d1000000-0000-0000-0000-000000000001', 900020, 'amparo_indirecto', '734/2026',  'Chapalita · uso de suelo', NULL, 'b1000000-0000-0000-0000-000000000001', 'Colonos de Chapalita, A.C.');
+SELECT alta_expediente('d1000000-0000-0000-0000-000000000001', 900030, 'amparo_revision',  '339/2026',  'Altamira · revisión');
 COMMIT;
-BEGIN; SET LOCAL ROLE app_usuario; SET LOCAL app.usuario_id = 'a2000000-0000-0000-0000-000000000002';
-SELECT alta_expediente('d2000000-0000-0000-0000-000000000002', 10, 'amparo_indirecto', '1418/2026', 'Tercero interesado');
-SELECT alta_expediente('d2000000-0000-0000-0000-000000000002', 20, 'amparo_indirecto', '999/2026',  'Otro amparo', NULL, NULL, 'GRUPO ALTAMIRA SA DE CV');
+BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claims = '{"sub": "a2000000-0000-0000-0000-000000000002"}';
+SELECT alta_expediente('d2000000-0000-0000-0000-000000000002', 900010, 'amparo_indirecto', '1418/2026', 'Tercero interesado');
+SELECT alta_expediente('d2000000-0000-0000-0000-000000000002', 900020, 'amparo_indirecto', '999/2026',  'Otro amparo', NULL, NULL, 'GRUPO ALTAMIRA SA DE CV');
 COMMIT;
 \o
 
@@ -116,7 +120,7 @@ END $$;
 -- Pruebas de acceso: cada usuario con su sesión
 -- ---------------------------------------------------------------------
 -- Ana (administradora D1): ve sus 3 expedientes, las 3 relaciones entre ellos y nada del 999.
-BEGIN; SET LOCAL ROLE app_usuario; SET LOCAL app.usuario_id = 'a1000000-0000-0000-0000-000000000001';
+BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claims = '{"sub": "a1000000-0000-0000-0000-000000000001"}';
 DO $$ BEGIN
   ASSERT (SELECT count(*) FROM v_expedientes) = 3, 'Ana ve 3 expedientes';
   ASSERT (SELECT count(*) FROM relaciones_asuntos) = 3, 'Ana ve 3 relaciones';
@@ -130,7 +134,7 @@ END $$;
 COMMIT;
 
 -- Mariana (abogada, solo asignados): ve el 734 y nada más.
-BEGIN; SET LOCAL ROLE app_usuario; SET LOCAL app.usuario_id = 'b1000000-0000-0000-0000-000000000001';
+BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claims = '{"sub": "b1000000-0000-0000-0000-000000000001"}';
 DO $$ DECLARE n integer; BEGIN
   ASSERT (SELECT string_agg(numero, ',') FROM v_expedientes) = '734/2026', 'Mariana ve solo el 734';
   ASSERT (SELECT count(*) FROM relaciones_asuntos) = 0, 'Mariana no ve relaciones con asuntos que no tiene';
@@ -143,12 +147,12 @@ END $$;
 COMMIT;
 
 -- Luis (consulta, sin asignaciones): no ve nada y no puede dar de alta.
-BEGIN; SET LOCAL ROLE app_usuario; SET LOCAL app.usuario_id = 'c1000000-0000-0000-0000-000000000001';
+BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claims = '{"sub": "c1000000-0000-0000-0000-000000000001"}';
 DO $$ BEGIN
   ASSERT (SELECT count(*) FROM v_expedientes) = 0, 'Luis no ve expedientes';
   ASSERT (SELECT count(*) FROM personas) = 0, 'Luis no ve personas';
   BEGIN
-    PERFORM alta_expediente('d1000000-0000-0000-0000-000000000001', 20, 'queja', '88/2026', 'x');
+    PERFORM alta_expediente('d1000000-0000-0000-0000-000000000001', 900020, 'queja', '88/2026', 'x');
     ASSERT false, 'Luis no debió poder dar de alta';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
@@ -156,7 +160,7 @@ END $$;
 COMMIT;
 
 -- Pedro (otro despacho): ve el 1418 y su 999, la relación entre ellos, y nada del despacho de Ana.
-BEGIN; SET LOCAL ROLE app_usuario; SET LOCAL app.usuario_id = 'a2000000-0000-0000-0000-000000000002';
+BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claims = '{"sub": "a2000000-0000-0000-0000-000000000002"}';
 DO $$ DECLARE n integer; BEGIN
   ASSERT (SELECT count(*) FROM v_expedientes) = 2, 'Pedro ve 2 expedientes';
   ASSERT (SELECT count(*) FROM relaciones_asuntos) = 1, 'Pedro ve solo la relación 1418-999';
@@ -167,7 +171,7 @@ DO $$ DECLARE n integer; BEGIN
   GET DIAGNOSTICS n = ROW_COUNT;
   ASSERT n = 0, 'Pedro no edita expedientes de Ana';
   BEGIN
-    PERFORM alta_expediente('d2000000-0000-0000-0000-000000000002', 20, 'queja', '88/2026', 'x');
+    PERFORM alta_expediente('d2000000-0000-0000-0000-000000000002', 900020, 'queja', '88/2026', 'x');
     ASSERT false, 'Pedro excedió el límite de su plan';
   EXCEPTION WHEN SQLSTATE '53400' THEN NULL;
   END;
@@ -175,6 +179,79 @@ DO $$ DECLARE n integer; BEGIN
     INSERT INTO actuaciones (asunto_id, tipo, fecha, titulo, fuente, huella)
     SELECT id, 'acuerdo', current_date, 'falso', 'x', 'x' FROM asuntos LIMIT 1;
     ASSERT false, 'nadie de la app escribe actuaciones';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END $$;
+COMMIT;
+
+-- ---------------------------------------------------------------------
+-- Registro: cada usuario nuevo recibe su despacho personal y no ve nada ajeno
+-- ---------------------------------------------------------------------
+INSERT INTO auth.users (id, email, raw_user_meta_data)
+VALUES ('e1000000-0000-0000-0000-000000000001', 'nueva@ejemplo.mx', '{"nombre": "Elena", "despacho": "Despacho Elena"}');
+BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claims = '{"sub": "e1000000-0000-0000-0000-000000000001"}';
+DO $$ BEGIN
+  ASSERT (SELECT nombre FROM despachos) = 'Despacho Elena', 'Elena ve solo su despacho';
+  ASSERT (SELECT rol FROM membresias) = 'administrador', 'Elena administra su despacho';
+  ASSERT (SELECT count(*) FROM v_expedientes) = 0, 'Elena no ve expedientes ajenos';
+  ASSERT (SELECT count(*) FROM usuarios) = 1, 'Elena solo se ve a sí misma';
+  BEGIN
+    PERFORM alta_expediente((SELECT id FROM despachos), 900020, 'amparo_indirecto', '12-2026', 'x');
+    ASSERT false, 'el número mal escrito debió rechazarse';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
+  BEGIN
+    PERFORM robot_guardar_revision((SELECT id FROM asuntos LIMIT 1), 'sin_cambios');
+    ASSERT false, 'un usuario no debe poder usar las funciones del robot';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END $$;
+COMMIT;
+
+-- ---------------------------------------------------------------------
+-- Robot: carga inicial sin novedades; lo que llega después sí es novedad
+-- ---------------------------------------------------------------------
+BEGIN; SET LOCAL ROLE service_role;
+DO $$
+DECLARE a uuid := (SELECT id FROM asuntos WHERE numero = '734/2026'); r jsonb;
+BEGIN
+  ASSERT (SELECT count(*) FROM robot_asuntos_pendientes(now())) = 4, 'los 4 asuntos esperan revisión';
+  DELETE FROM actuaciones WHERE asunto_id = a;   -- el 734 empieza sin actuaciones
+  r := robot_guardar_revision(a, 'sin_cambios',
+         '{"neun": "41000001", "acto_reclamado": "Cambio de uso de suelo", "fecha_presentacion": "2026-08-01", "url": "https://sise/734", "datos": {"Mesa": "II"}}',
+         '[{"huella": "sise:1", "tipo": "acuerdo", "fecha": "2026-08-02", "fecha_publicacion": "2026-08-03", "titulo": "Se admite la demanda", "sintesis": null},
+           {"huella": "sise:2", "tipo": "acuerdo", "fecha": "2026-08-10", "fecha_publicacion": "2026-08-11", "titulo": "Se niega la suspensión provisional", "sintesis": "SE NIEGA la suspensión provisional"}]');
+  ASSERT (r->>'carga_inicial')::boolean AND (r->>'nuevas')::int = 2, format('carga inicial: %s', r);
+  ASSERT (SELECT clase FROM actuaciones WHERE huella = 'sise:1') = 'admision', 'clasifica la admisión';
+  ASSERT (SELECT clase FROM actuaciones WHERE huella = 'sise:2') = 'suspension_provisional', 'clasifica la suspensión';
+  ASSERT (SELECT count(*) FROM actuacion_fechas f JOIN actuaciones ac ON ac.id = f.actuacion_id WHERE ac.asunto_id = a) = 4, 'emisión y publicación';
+  ASSERT (SELECT neun FROM asuntos WHERE id = a) = '41000001', 'guarda el NEUN';
+  ASSERT (SELECT sin_sintesis FROM robot_asuntos_pendientes(now(), 10, a)) = '{sise:1}', 'sabe qué síntesis faltan';
+END $$;
+COMMIT;
+-- La siguiente revisión ocurre después: trae un acuerdo nuevo, repite uno y completa una síntesis.
+BEGIN; SET LOCAL ROLE service_role;
+DO $$
+DECLARE a uuid := (SELECT id FROM asuntos WHERE numero = '734/2026'); r jsonb;
+BEGIN
+  r := robot_guardar_revision(a, 'sin_cambios', '{"neun": "41000001"}',
+         '[{"huella": "sise:1", "tipo": "acuerdo", "fecha": "2026-08-02", "titulo": "Se admite la demanda", "sintesis": "SE ADMITE la demanda de amparo"},
+           {"huella": "sise:3", "tipo": "acuerdo", "fecha": "2026-12-09", "fecha_publicacion": "2026-12-10", "titulo": "Se difiere la audiencia constitucional"}]');
+  ASSERT NOT (r->>'carga_inicial')::boolean AND (r->>'nuevas')::int = 1, format('segunda revisión: %s', r);
+  ASSERT (SELECT sintesis FROM actuaciones WHERE huella = 'sise:1') = 'SE ADMITE la demanda de amparo', 'completa la síntesis';
+  ASSERT (SELECT resultado FROM revisiones WHERE asunto_id = a ORDER BY id DESC LIMIT 1) = 'con_novedades', 'revisión con novedades';
+  r := robot_guardar_revision(a, 'no_localizado', NULL, '[]', 'no aparece');
+  ASSERT NOT (SELECT localizado FROM asuntos WHERE id = a), 'marca no localizado';
+END $$;
+COMMIT;
+BEGIN; SET LOCAL ROLE authenticated; SET LOCAL request.jwt.claims = '{"sub": "b1000000-0000-0000-0000-000000000001"}';
+DO $$ BEGIN
+  ASSERT (SELECT novedades FROM v_expedientes WHERE numero = '734/2026') = 1, 'Mariana ve 1 novedad en el 734';
+  PERFORM marcar_visto((SELECT id FROM v_expedientes WHERE numero = '734/2026'));
+  ASSERT (SELECT novedades FROM v_expedientes WHERE numero = '734/2026') = 0, 'al abrirlo deja de ser novedad';
+  BEGIN
+    PERFORM marcar_visto((SELECT id FROM expedientes WHERE false UNION SELECT '00000000-0000-0000-0000-000000000000'::uuid LIMIT 1));
+    ASSERT false, 'no marca expedientes ajenos';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
 END $$;

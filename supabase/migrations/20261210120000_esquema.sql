@@ -1,14 +1,16 @@
 -- =====================================================================
--- Lawgic Amparo · esquema de base de datos (PostgreSQL 15+)
+-- Lawgic Amparo · esquema de base de datos (Supabase, PostgreSQL 15+)
 -- =====================================================================
 -- Idea central
 --   * El expediente del PJF existe una sola vez (`asuntos`) con todo lo que
 --     publica el órgano: actuaciones, fechas, personas nombradas, audiencias.
 --   * Cada despacho lo SIGUE por su cuenta (`expedientes`): nombre interno,
 --     cliente, responsables, plazos y notas son privados de ese despacho.
---   * Cada usuario entra con su usuario y contraseña y solo ve los expedientes
---     que su rol y su asignación le permiten. La regla vive en la base de datos
---     (Row Level Security), no solo en las pantallas.
+--   * Cada usuario entra con su correo y su contraseña (Supabase Auth) y solo ve
+--     los expedientes que su rol y su asignación le permiten. La regla vive en la
+--     base de datos (Row Level Security), no solo en las pantallas.
+--   * El robot de monitoreo (Edge Function `barrido-sise`) lee el SISE a las 8:00
+--     y a las 19:00 (UTC-6) y guarda lo nuevo con robot_guardar_revision().
 --   * Toda persona nombrada en cualquier actuación queda registrada (`personas`
 --     + `menciones`), sea parte o no. Eso, más los números de expediente que una
 --     actuación cita (`referencias`), permite detectar amparos y recursos
@@ -16,7 +18,7 @@
 --
 -- Bloques
 --   1. Catálogos del PJF         circuitos, organos, dias_inhabiles
---   2. Cuentas y accesos         despachos, usuarios, membresias, invitaciones, sesiones
+--   2. Cuentas y accesos         despachos, usuarios, membresias, invitaciones
 --   3. Expediente del PJF        asuntos, actuaciones, actuacion_fechas, audiencias, revisiones
 --   4. Personas nombradas        personas, persona_alias, menciones
 --   5. Vínculos entre asuntos    referencias, relaciones_asuntos
@@ -28,14 +30,16 @@
 --  11. Vistas                    línea de tiempo, personas por asunto, lista de expedientes
 -- =====================================================================
 
-CREATE EXTENSION IF NOT EXISTS citext;    -- usuario y correo sin distinguir mayúsculas
-CREATE EXTENSION IF NOT EXISTS unaccent;  -- comparar nombres sin acentos
-CREATE EXTENSION IF NOT EXISTS pg_trgm;   -- parecido entre nombres y actos reclamados
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE EXTENSION IF NOT EXISTS citext   WITH SCHEMA extensions;   -- correo sin distinguir mayúsculas
+CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA extensions;   -- comparar nombres sin acentos
+CREATE EXTENSION IF NOT EXISTS pg_trgm  WITH SCHEMA extensions;   -- parecido entre nombres y actos reclamados
+SET search_path = public, extensions;
 
 -- ---------------------------------------------------------------------
 -- Tipos
 -- ---------------------------------------------------------------------
-CREATE TYPE tipo_organo       AS ENUM ('juzgado_distrito', 'tribunal_colegiado', 'tribunal_colegiado_apelacion', 'pleno_regional', 'scjn');
+CREATE TYPE tipo_organo       AS ENUM ('juzgado_distrito', 'tribunal_colegiado', 'tribunal_colegiado_apelacion', 'pleno_regional', 'scjn', 'otro');
 CREATE TYPE tipo_asunto       AS ENUM ('amparo_indirecto', 'amparo_directo', 'amparo_revision', 'queja', 'reclamacion', 'inconformidad', 'incidente', 'otro');
 CREATE TYPE rol_despacho      AS ENUM ('administrador', 'abogado', 'consulta');
 CREATE TYPE alcance_cartera   AS ENUM ('toda', 'asignados');
@@ -107,19 +111,13 @@ CREATE TABLE despachos (
   creado_en  timestamptz NOT NULL DEFAULT now()
 );
 
+-- El id es el mismo de auth.users: Supabase Auth guarda la contraseña cifrada,
+-- verifica el correo y bloquea intentos repetidos.
 CREATE TABLE usuarios (
-  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  nombre_usuario   citext NOT NULL UNIQUE CHECK (nombre_usuario ~ '^[a-zA-Z0-9._-]{3,40}$'),
+  id               uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
   email            citext NOT NULL UNIQUE,
   nombre           text NOT NULL,
-  password_hash    text,                            -- argon2id; la contraseña nunca se guarda en claro
-  password_cambiada_en timestamptz,
-  intentos_fallidos smallint NOT NULL DEFAULT 0,    -- bloqueo temporal tras varios intentos
-  bloqueado_hasta  timestamptz,
   whatsapp         text,                            -- E.164: +523300000000
-  totp_secreto_cifrado text,                        -- verificación en dos pasos, cifrado en la app
-  totp_activo      boolean NOT NULL DEFAULT false,
-  email_verificado_en timestamptz,
   ultimo_acceso_en timestamptz,
   creado_en        timestamptz NOT NULL DEFAULT now()
 );
@@ -151,17 +149,7 @@ CREATE TABLE invitaciones (
   creado_en    timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE sesiones (
-  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  usuario_id  uuid NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
-  token_hash  text NOT NULL UNIQUE,
-  ip          inet,
-  user_agent  text,
-  creada_en   timestamptz NOT NULL DEFAULT now(),
-  expira_en   timestamptz NOT NULL,
-  revocada_en timestamptz
-);
-CREATE INDEX sesiones_usuario_idx ON sesiones (usuario_id);
+-- Las sesiones las lleva Supabase Auth (auth.sessions).
 
 -- =====================================================================
 -- 3. EXPEDIENTE DEL PJF (datos públicos, compartidos entre despachos)
@@ -179,12 +167,14 @@ CREATE TABLE asuntos (
   localizado        boolean NOT NULL DEFAULT false,
   ultima_revision_en timestamptz,
   ultima_actuacion_en date,
+  url_sise          text,                           -- consulta pública del expediente en el SISE
+  datos_sise        jsonb,                          -- datos generales tal como los publica el SISE
   creado_en         timestamptz NOT NULL DEFAULT now(),
   UNIQUE (organo_id, tipo, numero)
 );
 CREATE INDEX asuntos_numero_idx   ON asuntos (numero_normalizado);
 CREATE INDEX asuntos_revision_idx ON asuntos (ultima_revision_en);
-CREATE INDEX asuntos_acto_trgm    ON asuntos USING gin (acto_reclamado gin_trgm_ops);
+CREATE INDEX asuntos_acto_trgm    ON asuntos USING gin (acto_reclamado extensions.gin_trgm_ops);
 
 -- Toda actuación: acuerdos del órgano y promociones de cualquier parte.
 CREATE TABLE actuaciones (
@@ -196,6 +186,7 @@ CREATE TABLE actuaciones (
   titulo        text NOT NULL,
   sintesis      text,
   folio         text,                               -- número de promoción, oficio o registro
+  cuaderno      text,                               -- principal, incidental… como lo publica el SISE
   promovente_id uuid,                               -- quién presentó la promoción (FK a personas, abajo)
   responde_a_id uuid REFERENCES actuaciones(id) ON DELETE SET NULL,  -- el acuerdo que provee una promoción apunta a ella
   url_documento text,
@@ -260,7 +251,7 @@ CREATE TABLE personas (
   fusionada_en       uuid REFERENCES personas(id), -- si se descubre que era la misma que otra
   creado_en          timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX personas_nombre_trgm ON personas USING gin (nombre_normalizado gin_trgm_ops);
+CREATE INDEX personas_nombre_trgm ON personas USING gin (nombre_normalizado extensions.gin_trgm_ops);
 
 -- Cada forma distinta en que aparece escrita una persona.
 CREATE TABLE persona_alias (
@@ -452,14 +443,14 @@ CREATE FUNCTION normalizar_nombre(p text) RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
   SELECT btrim(regexp_replace(
            regexp_replace(
-             regexp_replace(lower(public.unaccent('public.unaccent'::regdictionary, coalesce(p, ''))), '[^a-z0-9]+', ' ', 'g'),
+             regexp_replace(lower(extensions.unaccent('extensions.unaccent'::regdictionary, coalesce(p, ''))), '[^a-z0-9]+', ' ', 'g'),
            '\s+', ' ', 'g'),
          '\s(s ?a ?p ?i|s ?a ?b|s ?a|s ?de ?r ?l|s ?c|a ?c|s ?c ?p)( de c ?v)?\s*$', ''))
 $$;
 
 -- Busca a la persona por cualquiera de sus formas escritas; si no existe, la crea.
 CREATE FUNCTION persona_por_nombre(p_nombre text, p_tipo tipo_persona DEFAULT 'sin_definir') RETURNS uuid
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions AS $$
 DECLARE
   v_norm text := normalizar_nombre(p_nombre);
   v_id   uuid;
@@ -489,7 +480,7 @@ CREATE FUNCTION registrar_mencion(
   p_tipo       tipo_persona DEFAULT 'sin_definir',
   p_confianza  numeric DEFAULT 1
 ) RETURNS uuid
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions AS $$
 DECLARE v_persona uuid;
 BEGIN
   v_persona := persona_por_nombre(p_nombre,
@@ -503,7 +494,7 @@ END $$;
 -- Enlaza los números citados con los asuntos que ya existen en la base.
 -- Si el número aparece en un solo asunto, o en uno solo del mismo órgano del texto, se enlaza.
 CREATE FUNCTION resolver_referencias() RETURNS integer
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions AS $$
 DECLARE v_n integer;
 BEGIN
   UPDATE referencias r SET asunto_citado_id = x.asunto_id
@@ -527,7 +518,7 @@ END $$;
 --   persona_comun         la misma persona (no autoridad, no autorizado) aparece   puntaje 40 a 85
 --   mismo_acto_reclamado  misma autoridad responsable y acto reclamado parecido    puntaje según parecido
 CREATE FUNCTION detectar_relaciones(p_asunto uuid) RETURNS integer
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions AS $$
 DECLARE v_total integer := 0; v_n integer;
 BEGIN
   PERFORM resolver_referencias();
@@ -589,17 +580,17 @@ END $$;
 -- =====================================================================
 -- 10. REGLAS DE ACCESO (Row Level Security)
 -- =====================================================================
--- La aplicación abre cada conexión con   SET LOCAL app.usuario_id = '<uuid>';
--- bajo el rol `app_usuario`. El robot de monitoreo usa el rol dueño de las
--- tablas, que no pasa por estas reglas porque necesita ver todos los asuntos.
+-- La aplicación entra con el rol `authenticated` de Supabase y auth.uid() dice
+-- quién es el usuario. El robot usa `service_role`, que no pasa por estas reglas
+-- porque necesita ver todos los asuntos.
 
 CREATE FUNCTION usuario_actual() RETURNS uuid
 LANGUAGE sql STABLE AS $$
-  SELECT nullif(current_setting('app.usuario_id', true), '')::uuid
+  SELECT auth.uid()
 $$;
 
 CREATE FUNCTION es_miembro(p_despacho uuid, p_roles rol_despacho[] DEFAULT NULL) RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, extensions AS $$
   SELECT EXISTS (
     SELECT 1 FROM membresias m
      WHERE m.despacho_id = p_despacho AND m.usuario_id = usuario_actual() AND m.estado = 'activo'
@@ -608,7 +599,7 @@ $$;
 
 -- administrador o alcance 'toda' → toda la cartera del despacho; 'asignados' → solo lo suyo.
 CREATE FUNCTION puede_ver_expediente(p_expediente uuid) RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, extensions AS $$
   SELECT EXISTS (
     SELECT 1 FROM expedientes e
       JOIN membresias m ON m.despacho_id = e.despacho_id AND m.usuario_id = usuario_actual() AND m.estado = 'activo'
@@ -618,7 +609,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
 $$;
 
 CREATE FUNCTION puede_editar_expediente(p_expediente uuid) RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, extensions AS $$
   SELECT puede_ver_expediente(p_expediente) AND EXISTS (
     SELECT 1 FROM expedientes e JOIN membresias m ON m.despacho_id = e.despacho_id AND m.usuario_id = usuario_actual()
      WHERE e.id = p_expediente AND m.rol IN ('administrador', 'abogado'))
@@ -626,13 +617,13 @@ $$;
 
 -- Un asunto del PJF se ve solo a través de un expediente visible para el usuario.
 CREATE FUNCTION puede_ver_asunto(p_asunto uuid) RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, extensions AS $$
   SELECT EXISTS (SELECT 1 FROM expedientes e WHERE e.asunto_id = p_asunto AND puede_ver_expediente(e.id))
 $$;
 
 -- Una persona se ve si está nombrada en algún asunto visible para el usuario.
 CREATE FUNCTION puede_ver_persona(p_persona uuid) RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, extensions AS $$
   SELECT EXISTS (SELECT 1 FROM menciones m WHERE m.persona_id = p_persona AND puede_ver_asunto(m.asunto_id))
 $$;
 
@@ -648,7 +639,7 @@ CREATE FUNCTION alta_expediente(
   p_responsable uuid DEFAULT NULL,
   p_quejoso     text DEFAULT NULL
 ) RETURNS uuid
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions AS $$
 DECLARE
   v_usuario uuid := usuario_actual();
   v_resp    uuid := coalesce(p_responsable, usuario_actual());
@@ -670,7 +661,14 @@ BEGIN
     RAISE EXCEPTION 'El despacho llegó al límite de % expedientes de su plan', v_limite USING ERRCODE = '53400';
   END IF;
 
-  INSERT INTO asuntos (organo_id, tipo, numero) VALUES (p_organo, p_tipo, btrim(p_numero))
+  IF btrim(p_numero) !~ '^[0-9]{1,6}/[0-9]{4}$' THEN
+    RAISE EXCEPTION 'El número de expediente debe tener la forma 1418/2026' USING ERRCODE = '22023';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM organos WHERE id = p_organo AND activo) THEN
+    RAISE EXCEPTION 'El órgano no existe o ya no está en funciones' USING ERRCODE = '23503';
+  END IF;
+
+  INSERT INTO asuntos (organo_id, tipo, numero) VALUES (p_organo, p_tipo, regexp_replace(btrim(p_numero), '^0+', ''))
   ON CONFLICT (organo_id, tipo, numero) DO UPDATE SET numero = EXCLUDED.numero
   RETURNING id INTO v_asunto;
 
@@ -697,25 +695,28 @@ BEGIN
   RETURN v_exp;
 END $$;
 
-DO $$ BEGIN
-  CREATE ROLE app_usuario NOLOGIN;
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+-- Supabase da por omisión todos los permisos a anon y authenticated: se quitan
+-- y se otorgan solo los necesarios.
+REVOKE ALL ON ALL TABLES    IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES    FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION usuario_actual, es_miembro, puede_ver_expediente, puede_editar_expediente,
+      puede_ver_asunto, puede_ver_persona, normalizar_nombre TO authenticated;
+GRANT EXECUTE ON FUNCTION alta_expediente TO authenticated;   -- las de personas y relaciones son solo del robot
 
-REVOKE ALL ON FUNCTION alta_expediente, registrar_mencion, persona_por_nombre, resolver_referencias, detectar_relaciones FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION alta_expediente TO app_usuario;   -- las otras cuatro son solo del robot
-
-GRANT USAGE ON SCHEMA public TO app_usuario;
-GRANT SELECT ON circuitos, organos, dias_inhabiles TO app_usuario;
+GRANT USAGE ON SCHEMA public TO authenticated;
+GRANT SELECT ON circuitos, organos, dias_inhabiles TO authenticated;
 GRANT SELECT, INSERT, UPDATE ON despachos, usuarios, membresias, invitaciones, clientes,
-      expediente_usuarios, plazos, notas, preferencias_alerta, notificaciones TO app_usuario;
-GRANT SELECT, UPDATE ON expedientes TO app_usuario;            -- el alta va por alta_expediente()
-GRANT DELETE ON expediente_usuarios, notas, preferencias_alerta, invitaciones, membresias TO app_usuario;
+      expediente_usuarios, plazos, notas, preferencias_alerta, notificaciones TO authenticated;
+GRANT SELECT, UPDATE ON expedientes TO authenticated;            -- el alta va por alta_expediente()
+GRANT DELETE ON expediente_usuarios, notas, preferencias_alerta, invitaciones, membresias TO authenticated;
 GRANT SELECT ON asuntos, actuaciones, actuacion_fechas, audiencias, revisiones,
-      personas, persona_alias, menciones, referencias TO app_usuario;   -- solo el robot los escribe
-GRANT SELECT ON relaciones_asuntos TO app_usuario;
-GRANT UPDATE (confirmado_por, confirmado_en, descartada) ON relaciones_asuntos TO app_usuario;
-GRANT SELECT, INSERT ON bitacora TO app_usuario;
-GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO app_usuario;
+      personas, persona_alias, menciones, referencias TO authenticated;   -- solo el robot los escribe
+GRANT SELECT ON relaciones_asuntos TO authenticated;
+GRANT UPDATE (confirmado_por, confirmado_en, descartada) ON relaciones_asuntos TO authenticated;
+GRANT SELECT, INSERT ON bitacora TO authenticated;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO authenticated;
 
 ALTER TABLE despachos           ENABLE ROW LEVEL SECURITY;
 ALTER TABLE usuarios            ENABLE ROW LEVEL SECURITY;
@@ -741,65 +742,65 @@ ALTER TABLE notificaciones      ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bitacora            ENABLE ROW LEVEL SECURITY;
 
 -- Despachos y equipo
-CREATE POLICY despachos_ver    ON despachos FOR SELECT TO app_usuario USING (es_miembro(id));
-CREATE POLICY despachos_editar ON despachos FOR UPDATE TO app_usuario USING (es_miembro(id, '{administrador}'));
-CREATE POLICY usuarios_ver ON usuarios FOR SELECT TO app_usuario USING (
+CREATE POLICY despachos_ver    ON despachos FOR SELECT TO authenticated USING (es_miembro(id));
+CREATE POLICY despachos_editar ON despachos FOR UPDATE TO authenticated USING (es_miembro(id, '{administrador}'));
+CREATE POLICY usuarios_ver ON usuarios FOR SELECT TO authenticated USING (
   id = usuario_actual() OR EXISTS (SELECT 1 FROM membresias m WHERE m.usuario_id = usuarios.id AND es_miembro(m.despacho_id)));
-CREATE POLICY usuarios_editar ON usuarios FOR UPDATE TO app_usuario USING (id = usuario_actual());
-CREATE POLICY membresias_ver   ON membresias FOR SELECT TO app_usuario USING (es_miembro(despacho_id));
-CREATE POLICY membresias_admin ON membresias FOR ALL TO app_usuario
+CREATE POLICY usuarios_editar ON usuarios FOR UPDATE TO authenticated USING (id = usuario_actual());
+CREATE POLICY membresias_ver   ON membresias FOR SELECT TO authenticated USING (es_miembro(despacho_id));
+CREATE POLICY membresias_admin ON membresias FOR ALL TO authenticated
   USING (es_miembro(despacho_id, '{administrador}')) WITH CHECK (es_miembro(despacho_id, '{administrador}'));
-CREATE POLICY invitaciones_admin ON invitaciones FOR ALL TO app_usuario
+CREATE POLICY invitaciones_admin ON invitaciones FOR ALL TO authenticated
   USING (es_miembro(despacho_id, '{administrador}')) WITH CHECK (es_miembro(despacho_id, '{administrador}'));
 
 -- Cartera
-CREATE POLICY clientes_ver    ON clientes FOR SELECT TO app_usuario USING (es_miembro(despacho_id));
-CREATE POLICY clientes_crear  ON clientes FOR INSERT TO app_usuario WITH CHECK (es_miembro(despacho_id, '{administrador,abogado}'));
-CREATE POLICY clientes_editar ON clientes FOR UPDATE TO app_usuario USING (es_miembro(despacho_id, '{administrador,abogado}'));
-CREATE POLICY expedientes_ver    ON expedientes FOR SELECT TO app_usuario USING (puede_ver_expediente(id));
-CREATE POLICY expedientes_editar ON expedientes FOR UPDATE TO app_usuario USING (puede_editar_expediente(id));
-CREATE POLICY asignaciones_ver ON expediente_usuarios FOR SELECT TO app_usuario USING (puede_ver_expediente(expediente_id));
-CREATE POLICY asignaciones_cambiar ON expediente_usuarios FOR ALL TO app_usuario
+CREATE POLICY clientes_ver    ON clientes FOR SELECT TO authenticated USING (es_miembro(despacho_id));
+CREATE POLICY clientes_crear  ON clientes FOR INSERT TO authenticated WITH CHECK (es_miembro(despacho_id, '{administrador,abogado}'));
+CREATE POLICY clientes_editar ON clientes FOR UPDATE TO authenticated USING (es_miembro(despacho_id, '{administrador,abogado}'));
+CREATE POLICY expedientes_ver    ON expedientes FOR SELECT TO authenticated USING (puede_ver_expediente(id));
+CREATE POLICY expedientes_editar ON expedientes FOR UPDATE TO authenticated USING (puede_editar_expediente(id));
+CREATE POLICY asignaciones_ver ON expediente_usuarios FOR SELECT TO authenticated USING (puede_ver_expediente(expediente_id));
+CREATE POLICY asignaciones_cambiar ON expediente_usuarios FOR ALL TO authenticated
   USING (EXISTS (SELECT 1 FROM expedientes e WHERE e.id = expediente_id
                   AND (es_miembro(e.despacho_id, '{administrador}') OR e.creado_por = usuario_actual())))
   WITH CHECK (EXISTS (SELECT 1 FROM expedientes e WHERE e.id = expediente_id
                   AND (es_miembro(e.despacho_id, '{administrador}') OR e.creado_por = usuario_actual())));
-CREATE POLICY plazos_ver    ON plazos FOR SELECT TO app_usuario USING (puede_ver_expediente(expediente_id));
-CREATE POLICY plazos_crear  ON plazos FOR INSERT TO app_usuario WITH CHECK (puede_editar_expediente(expediente_id));
-CREATE POLICY plazos_editar ON plazos FOR UPDATE TO app_usuario USING (puede_editar_expediente(expediente_id));
-CREATE POLICY notas_ver     ON notas  FOR SELECT TO app_usuario USING (puede_ver_expediente(expediente_id));
-CREATE POLICY notas_crear   ON notas  FOR INSERT TO app_usuario
+CREATE POLICY plazos_ver    ON plazos FOR SELECT TO authenticated USING (puede_ver_expediente(expediente_id));
+CREATE POLICY plazos_crear  ON plazos FOR INSERT TO authenticated WITH CHECK (puede_editar_expediente(expediente_id));
+CREATE POLICY plazos_editar ON plazos FOR UPDATE TO authenticated USING (puede_editar_expediente(expediente_id));
+CREATE POLICY notas_ver     ON notas  FOR SELECT TO authenticated USING (puede_ver_expediente(expediente_id));
+CREATE POLICY notas_crear   ON notas  FOR INSERT TO authenticated
   WITH CHECK (puede_editar_expediente(expediente_id) AND autor_id = usuario_actual());
-CREATE POLICY notas_borrar  ON notas  FOR DELETE TO app_usuario USING (autor_id = usuario_actual());
+CREATE POLICY notas_borrar  ON notas  FOR DELETE TO authenticated USING (autor_id = usuario_actual());
 
 -- Expediente del PJF: se ve a través de un expediente visible
-CREATE POLICY asuntos_ver     ON asuntos     FOR SELECT TO app_usuario USING (puede_ver_asunto(id));
-CREATE POLICY actuaciones_ver ON actuaciones FOR SELECT TO app_usuario USING (puede_ver_asunto(asunto_id));
-CREATE POLICY fechas_ver      ON actuacion_fechas FOR SELECT TO app_usuario
+CREATE POLICY asuntos_ver     ON asuntos     FOR SELECT TO authenticated USING (puede_ver_asunto(id));
+CREATE POLICY actuaciones_ver ON actuaciones FOR SELECT TO authenticated USING (puede_ver_asunto(asunto_id));
+CREATE POLICY fechas_ver      ON actuacion_fechas FOR SELECT TO authenticated
   USING (EXISTS (SELECT 1 FROM actuaciones a WHERE a.id = actuacion_id AND puede_ver_asunto(a.asunto_id)));
-CREATE POLICY audiencias_ver  ON audiencias  FOR SELECT TO app_usuario USING (puede_ver_asunto(asunto_id));
-CREATE POLICY revisiones_ver  ON revisiones  FOR SELECT TO app_usuario USING (puede_ver_asunto(asunto_id));
+CREATE POLICY audiencias_ver  ON audiencias  FOR SELECT TO authenticated USING (puede_ver_asunto(asunto_id));
+CREATE POLICY revisiones_ver  ON revisiones  FOR SELECT TO authenticated USING (puede_ver_asunto(asunto_id));
 
 -- Personas: se ve a quien está nombrado en un asunto visible, y solo esas menciones.
-CREATE POLICY personas_ver  ON personas      FOR SELECT TO app_usuario USING (puede_ver_persona(id));
-CREATE POLICY alias_ver     ON persona_alias FOR SELECT TO app_usuario USING (puede_ver_persona(persona_id));
-CREATE POLICY menciones_ver ON menciones     FOR SELECT TO app_usuario USING (puede_ver_asunto(asunto_id));
+CREATE POLICY personas_ver  ON personas      FOR SELECT TO authenticated USING (puede_ver_persona(id));
+CREATE POLICY alias_ver     ON persona_alias FOR SELECT TO authenticated USING (puede_ver_persona(persona_id));
+CREATE POLICY menciones_ver ON menciones     FOR SELECT TO authenticated USING (puede_ver_asunto(asunto_id));
 
 -- Vínculos: una referencia se ve con su asunto; una relación, solo si ambos asuntos son visibles.
 -- Así nadie se entera de que otro despacho sigue un asunto relacionado.
-CREATE POLICY referencias_ver ON referencias FOR SELECT TO app_usuario USING (puede_ver_asunto(asunto_id));
-CREATE POLICY relaciones_ver  ON relaciones_asuntos FOR SELECT TO app_usuario
+CREATE POLICY referencias_ver ON referencias FOR SELECT TO authenticated USING (puede_ver_asunto(asunto_id));
+CREATE POLICY relaciones_ver  ON relaciones_asuntos FOR SELECT TO authenticated
   USING (puede_ver_asunto(asunto_id) AND puede_ver_asunto(relacionado_id));
-CREATE POLICY relaciones_confirmar ON relaciones_asuntos FOR UPDATE TO app_usuario
+CREATE POLICY relaciones_confirmar ON relaciones_asuntos FOR UPDATE TO authenticated
   USING (puede_ver_asunto(asunto_id) AND puede_ver_asunto(relacionado_id));
 
 -- Alertas y bitácora
-CREATE POLICY preferencias_propias ON preferencias_alerta FOR ALL TO app_usuario
+CREATE POLICY preferencias_propias ON preferencias_alerta FOR ALL TO authenticated
   USING (usuario_id = usuario_actual()) WITH CHECK (usuario_id = usuario_actual() AND es_miembro(despacho_id));
-CREATE POLICY notificaciones_propias ON notificaciones FOR SELECT TO app_usuario USING (usuario_id = usuario_actual());
-CREATE POLICY notificaciones_leer    ON notificaciones FOR UPDATE TO app_usuario USING (usuario_id = usuario_actual());
-CREATE POLICY bitacora_ver   ON bitacora FOR SELECT TO app_usuario USING (es_miembro(despacho_id, '{administrador}'));
-CREATE POLICY bitacora_crear ON bitacora FOR INSERT TO app_usuario WITH CHECK (usuario_id = usuario_actual());
+CREATE POLICY notificaciones_propias ON notificaciones FOR SELECT TO authenticated USING (usuario_id = usuario_actual());
+CREATE POLICY notificaciones_leer    ON notificaciones FOR UPDATE TO authenticated USING (usuario_id = usuario_actual());
+CREATE POLICY bitacora_ver   ON bitacora FOR SELECT TO authenticated USING (es_miembro(despacho_id, '{administrador}'));
+CREATE POLICY bitacora_crear ON bitacora FOR INSERT TO authenticated WITH CHECK (usuario_id = usuario_actual());
 
 -- =====================================================================
 -- 11. VISTAS
@@ -832,16 +833,19 @@ SELECT m.asunto_id, p.id AS persona_id, p.nombre, p.tipo,
 
 -- Lista de expedientes para la pantalla principal.
 CREATE VIEW v_expedientes WITH (security_invoker = true) AS
-SELECT e.id, e.despacho_id, e.nombre_interno, e.estado, e.monitoreo_activo,
-       a.id AS asunto_id, a.numero, a.tipo, a.acto_reclamado,
+SELECT e.id, e.despacho_id, e.nombre_interno, e.estado, e.monitoreo_activo, e.ultimo_visto_en, e.creado_en,
+       a.id AS asunto_id, a.numero, a.tipo, a.acto_reclamado, a.neun, a.localizado, a.url_sise, a.datos_sise,
        (SELECT string_agg(p.nombre, '; ') FROM menciones m JOIN personas p ON p.id = m.persona_id
          WHERE m.asunto_id = a.id AND m.calidad = 'quejoso') AS quejosos,
-       o.nombre AS organo, o.nombre_corto AS organo_corto, c.nombre AS circuito,
+       o.id AS organo_id, o.nombre AS organo, o.nombre_corto AS organo_corto, c.nombre AS circuito,
        ua.fecha AS ultima_actuacion_fecha, ua.titulo AS ultima_actuacion,
-       (ua.detectado_en > coalesce(e.ultimo_visto_en, '-infinity')) AS tiene_novedad,
+       (SELECT count(*) FROM actuaciones n
+         WHERE n.asunto_id = a.id AND n.detectado_en > coalesce(e.ultimo_visto_en, '-infinity')) AS novedades,
+       (SELECT count(*) FROM actuaciones n WHERE n.asunto_id = a.id) AS total_actuaciones,
        (SELECT count(*) FROM relaciones_asuntos r
          WHERE (r.asunto_id = a.id OR r.relacionado_id = a.id) AND NOT r.descartada) AS relaciones,
-       a.ultima_revision_en
+       a.ultima_revision_en,
+       (SELECT rv.resultado FROM revisiones rv WHERE rv.asunto_id = a.id ORDER BY rv.iniciada_en DESC LIMIT 1) AS ultimo_resultado
   FROM expedientes e
   JOIN asuntos a ON a.id = e.asunto_id
   JOIN organos o ON o.id = a.organo_id
@@ -850,4 +854,162 @@ SELECT e.id, e.despacho_id, e.nombre_interno, e.estado, e.monitoreo_activo,
        SELECT ac.fecha, ac.titulo, ac.detectado_en FROM actuaciones ac
         WHERE ac.asunto_id = a.id ORDER BY ac.fecha DESC, ac.detectado_en DESC LIMIT 1) ua ON true;
 
-GRANT SELECT ON v_linea_tiempo, v_personas_asunto, v_expedientes TO app_usuario;
+GRANT SELECT ON v_linea_tiempo, v_personas_asunto, v_expedientes TO authenticated;
+
+-- =====================================================================
+-- 12. ALTA DE USUARIOS (Supabase Auth)
+-- =====================================================================
+-- Al registrarse, cada usuario recibe su propio despacho como administrador.
+-- Así nadie ve expedientes ajenos; para compartir, el administrador invita.
+CREATE FUNCTION nuevo_usuario() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions AS $$
+DECLARE
+  v_nombre text := coalesce(nullif(btrim(NEW.raw_user_meta_data->>'nombre'), ''), split_part(NEW.email, '@', 1));
+  v_desp   uuid;
+BEGIN
+  INSERT INTO usuarios (id, email, nombre) VALUES (NEW.id, NEW.email, v_nombre);
+  INSERT INTO despachos (nombre, slug)
+  VALUES (coalesce(nullif(btrim(NEW.raw_user_meta_data->>'despacho'), ''), 'Despacho de ' || v_nombre),
+          'd-' || replace(NEW.id::text, '-', ''))
+  RETURNING id INTO v_desp;
+  INSERT INTO membresias (despacho_id, usuario_id, rol, alcance) VALUES (v_desp, NEW.id, 'administrador', 'toda');
+  RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION nuevo_usuario FROM PUBLIC, anon, authenticated;
+CREATE TRIGGER al_crear_usuario AFTER INSERT ON auth.users FOR EACH ROW EXECUTE FUNCTION nuevo_usuario();
+
+-- El usuario abrió el expediente: lo nuevo deja de marcarse como novedad.
+CREATE FUNCTION marcar_visto(p_expediente uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions AS $$
+BEGIN
+  IF NOT puede_ver_expediente(p_expediente) THEN
+    RAISE EXCEPTION 'Sin acceso a ese expediente' USING ERRCODE = '42501';
+  END IF;
+  UPDATE expedientes SET ultimo_visto_en = now() WHERE id = p_expediente;
+END $$;
+REVOKE ALL ON FUNCTION marcar_visto FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION marcar_visto TO authenticated;
+
+-- =====================================================================
+-- 13. ROBOT DE MONITOREO (solo service_role)
+-- =====================================================================
+-- Clase aproximada de una actuación a partir de su texto, para ordenar y colorear.
+CREATE FUNCTION clasificar_actuacion(p text) RETURNS clase_actuacion
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN t ~ 'sentencia|se sobresee|se concede el amparo|se niega el amparo|la justicia de la union' THEN 'sentencia'
+    WHEN t ~ 'difier'                                   THEN 'diferimiento'
+    WHEN t ~ 'suspension definitiva'                    THEN 'suspension_definitiva'
+    WHEN t ~ 'suspension provisional'                   THEN 'suspension_provisional'
+    WHEN t ~ 'ejecutori'                                THEN 'ejecutoria'
+    WHEN t ~ 'cumplimiento'                             THEN 'cumplimiento'
+    WHEN t ~ 'desecha'                                  THEN 'desechamiento'
+    WHEN t ~ 'previen|prevenc'                          THEN 'prevencion'
+    WHEN t ~ 'se admite|admite la demanda|se admitio'   THEN 'admision'
+    WHEN t ~ 'recurso|revision|queja'                   THEN 'recurso'
+    WHEN t ~ 'informe justificado'                      THEN 'informe_justificado'
+    WHEN t ~ 'informe previo'                           THEN 'informe_previo'
+    WHEN t ~ 'audiencia'                                THEN 'audiencia'
+    WHEN t ~ 'requier|requerimiento'                    THEN 'requerimiento'
+    WHEN t ~ 'alegatos'                                 THEN 'alegatos'
+    ELSE 'tramite' END::clase_actuacion
+  FROM (SELECT normalizar_nombre(p) AS t) x
+$$;
+
+-- Asuntos que toca revisar: los que sigue al menos un despacho con el monitoreo activo
+-- y que aún no se revisaron en esta corrida. Con p_asunto, solo ese.
+CREATE FUNCTION robot_asuntos_pendientes(p_corrida timestamptz, p_limite integer DEFAULT 500, p_asunto uuid DEFAULT NULL)
+RETURNS TABLE (asunto_id uuid, organo_id integer, tipo tipo_asunto, numero text, huellas text[], sin_sintesis text[])
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, extensions AS $$
+  SELECT a.id, a.organo_id, a.tipo, a.numero,
+         coalesce((SELECT array_agg(ac.huella) FROM actuaciones ac WHERE ac.asunto_id = a.id), '{}'),
+         coalesce((SELECT array_agg(ac.huella ORDER BY ac.fecha DESC) FROM actuaciones ac
+                    WHERE ac.asunto_id = a.id AND ac.sintesis IS NULL AND ac.tipo <> 'sentencia'), '{}')
+    FROM asuntos a
+   WHERE (p_asunto IS NOT NULL AND a.id = p_asunto)
+      OR (p_asunto IS NULL
+          AND EXISTS (SELECT 1 FROM expedientes e WHERE e.asunto_id = a.id AND e.monitoreo_activo AND e.archivado_en IS NULL)
+          AND (a.ultima_revision_en IS NULL OR a.ultima_revision_en < p_corrida))
+   ORDER BY a.ultima_revision_en NULLS FIRST
+   LIMIT p_limite
+$$;
+
+-- Guarda el resultado de leer un asunto en el SISE, todo en una transacción.
+--   p_datos:        {neun, acto_reclamado, fecha_presentacion, url, datos}
+--   p_actuaciones:  [{huella, tipo, fecha, fecha_publicacion, titulo, sintesis, folio, cuaderno, url}]
+-- La primera lectura de un asunto es carga inicial: no cuenta como novedad.
+CREATE FUNCTION robot_guardar_revision(
+  p_asunto      uuid,
+  p_resultado   resultado_revision,
+  p_datos       jsonb DEFAULT NULL,
+  p_actuaciones jsonb DEFAULT '[]',
+  p_error       text DEFAULT NULL,
+  p_iniciada    timestamptz DEFAULT now()
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions AS $$
+DECLARE
+  v_primera boolean;
+  v_nuevas  integer := 0;
+BEGIN
+  IF p_resultado IN ('error', 'no_localizado') THEN
+    UPDATE asuntos SET ultima_revision_en = now(),
+                       localizado = CASE WHEN p_resultado = 'no_localizado' THEN false ELSE localizado END
+     WHERE id = p_asunto;
+    INSERT INTO revisiones (asunto_id, iniciada_en, terminada_en, resultado, detalle_error)
+    VALUES (p_asunto, p_iniciada, now(), p_resultado, p_error);
+    RETURN jsonb_build_object('nuevas', 0, 'carga_inicial', false, 'resultado', p_resultado);
+  END IF;
+
+  v_primera := NOT EXISTS (SELECT 1 FROM actuaciones WHERE asunto_id = p_asunto);
+
+  WITH x AS (
+    SELECT * FROM jsonb_to_recordset(coalesce(p_actuaciones, '[]')) AS r(
+      huella text, tipo text, fecha date, fecha_publicacion date, titulo text, sintesis text, folio text, cuaderno text, url text)
+  ), nuevas AS (
+    INSERT INTO actuaciones (asunto_id, tipo, clase, fecha, titulo, sintesis, folio, cuaderno, url_documento, fuente, huella)
+    SELECT p_asunto, x.tipo::tipo_actuacion,
+           CASE WHEN x.tipo = 'sentencia' THEN 'sentencia'::clase_actuacion
+                ELSE clasificar_actuacion(coalesce(x.sintesis, x.titulo)) END,
+           x.fecha, x.titulo, x.sintesis, x.folio, x.cuaderno, x.url, 'sise', x.huella
+      FROM x
+    ON CONFLICT (asunto_id, huella) DO NOTHING
+    RETURNING id, huella, fecha
+  ), f1 AS (
+    INSERT INTO actuacion_fechas (actuacion_id, tipo, fecha) SELECT id, 'emision', fecha FROM nuevas RETURNING 1
+  ), f2 AS (
+    INSERT INTO actuacion_fechas (actuacion_id, tipo, fecha)
+    SELECT n.id, 'publicacion_lista', x.fecha_publicacion FROM nuevas n JOIN x ON x.huella = n.huella
+     WHERE x.fecha_publicacion IS NOT NULL RETURNING 1
+  )
+  SELECT count(*) INTO v_nuevas FROM nuevas;
+
+  -- Completa la síntesis de actuaciones que se guardaron solo con el resumen.
+  UPDATE actuaciones ac SET sintesis = r.sintesis
+    FROM jsonb_to_recordset(coalesce(p_actuaciones, '[]')) AS r(huella text, sintesis text)
+   WHERE ac.asunto_id = p_asunto AND ac.huella = r.huella AND ac.sintesis IS NULL AND r.sintesis IS NOT NULL;
+
+  UPDATE asuntos SET
+    neun               = coalesce(nullif(p_datos->>'neun', ''), neun),
+    acto_reclamado     = coalesce(nullif(p_datos->>'acto_reclamado', ''), acto_reclamado),
+    fecha_presentacion = coalesce((nullif(p_datos->>'fecha_presentacion', ''))::date, fecha_presentacion),
+    url_sise           = coalesce(p_datos->>'url', url_sise),
+    datos_sise         = coalesce(p_datos->'datos', datos_sise),
+    localizado         = true,
+    ultima_revision_en = now(),
+    ultima_actuacion_en = (SELECT max(fecha) FROM actuaciones WHERE asunto_id = p_asunto)
+   WHERE id = p_asunto;
+
+  IF v_primera THEN
+    UPDATE expedientes SET ultimo_visto_en = now() WHERE asunto_id = p_asunto;
+  END IF;
+
+  INSERT INTO revisiones (asunto_id, iniciada_en, terminada_en, resultado, actuaciones_nuevas)
+  VALUES (p_asunto, p_iniciada, now(),
+          CASE WHEN v_nuevas > 0 AND NOT v_primera THEN 'con_novedades' ELSE 'sin_cambios' END::resultado_revision,
+          v_nuevas);
+  RETURN jsonb_build_object('nuevas', v_nuevas, 'carga_inicial', v_primera, 'resultado', 'ok');
+END $$;
+
+REVOKE ALL ON FUNCTION clasificar_actuacion, robot_asuntos_pendientes, robot_guardar_revision FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION robot_asuntos_pendientes, robot_guardar_revision TO service_role;
+GRANT EXECUTE ON FUNCTION clasificar_actuacion TO service_role;

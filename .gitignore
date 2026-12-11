@@ -10,3 +10,8 @@ Icon?
 .env.*
 node_modules/
 .vercel/
+
+# Supabase CLI y Deno
+supabase/.temp/
+supabase/.branches/
+deno.lock

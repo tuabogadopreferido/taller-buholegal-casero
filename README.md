@@ -2,28 +2,47 @@
 
 Taller: monitoreo de expedientes de amparo del Poder Judicial de la Federación.
 
-El usuario da de alta sus expedientes federales; la aplicación revisa a diario los acuerdos publicados, avisa por correo o WhatsApp cuando hay uno nuevo y calcula el plazo que abre. Varios usuarios comparten un despacho, cada uno con su contraseña y con acceso solo a los expedientes que su rol le permite.
+El usuario da de alta sus expedientes federales y la aplicación los consulta en el SISE público del PJF todos los días a las 8:00 y a las 19:00 (UTC-6). Cada acuerdo o resolución nueva se guarda en la base de datos y aparece marcada en la app hasta que el usuario abre el expediente. Varios usuarios comparten un despacho, cada uno con su correo y su contraseña, y cada quien ve solo los expedientes que su rol le permite.
 
-## Estado
+## Piezas
 
-- `prototipo/index.html`: diseño navegable con el estilo de lawgic.mx. Se abre directo en el navegador. Todos los datos son ficticios.
-- `db/schema.sql`: esquema de PostgreSQL 15 o superior. Tiene 26 tablas, reglas de acceso por fila y las funciones de alta, registro de personas y detección de relaciones.
-- `db/pruebas.sql`: caso de prueba con dos despachos y cuatro usuarios que comprueba cada regla. Pasa completo en PostgreSQL 17.
-- Pendiente: elegir dónde se aloja la base, la autenticación en la app y el monitoreo real de acuerdos.
+| Carpeta | Qué es |
+|---|---|
+| `app/` | La aplicación: acceso, lista de expedientes, novedades, ficha con todos los acuerdos y alta. HTML y JavaScript sin compilación; habla con Supabase desde el navegador. |
+| `supabase/migrations/` | Esquema de la base (26 tablas, reglas por fila, alta de expedientes, funciones del robot), catálogo de 622 órganos del PJF y programación del barrido. |
+| `supabase/functions/barrido-sise/` | El robot. Lee el SISE con la misma ruta de la skill `consulta-sise` (sin captcha ni sesión) y guarda lo nuevo. |
+| `supabase/functions/_shared/openrouter.ts` | Conexión con OpenRouter con cascada de modelos gratuitos. |
+| `db/` | Pruebas del esquema en un PostgreSQL local (`auth_local.sql` imita lo mínimo de Supabase). |
 
-Para correr las pruebas:
+## Cómo funciona el monitoreo
+
+1. **Alta.** El usuario elige el tipo de asunto, el juzgado o tribunal y el número. `alta_expediente()` crea el asunto (una sola vez aunque lo sigan varios despachos) y el seguimiento del despacho. La app pide en ese momento la primera lectura del SISE.
+2. **Primera lectura.** Se guardan todos los acuerdos publicados, con la síntesis completa de los cinco más recientes, más NEUN, acto reclamado, audiencias y suspensiones. Esa carga no cuenta como novedad.
+3. **Barridos de las 8:00 y las 19:00.** `pg_cron` llama a la Edge Function con un token guardado en Vault. El robot revisa cada asunto con monitoreo activo, de cuatro en cuatro, y guarda los acuerdos y resoluciones que no tenía. Si se le acaba el tiempo de la función, se vuelve a llamar con la misma corrida hasta terminar.
+4. **Novedades.** Lo detectado después de la última vez que el usuario abrió el expediente aparece como «Nuevo». También hay un botón «Revisar ahora» por expediente.
+
+Lo que el SISE no publica no existe para el robot: un acuerdo sin publicar no aparece, y la síntesis es la del SISE, no el auto completo.
+
+## Inteligencia artificial (OpenRouter)
+
+`completar(mensajes)` prueba los modelos en orden y pasa al siguiente si uno falla, se queda sin cupo, tarda demasiado o responde vacío. Cascada actual, probada el 10-dic-2026:
+
+1. `meta/muse-ember-1.1:free` (modelo principal)
+2. `nvidia/nemotron-3-ultra-550b-a55b:free`
+3. `nvidia/nemotron-3.5-super-vl:free`
+4. `google/gemma-4-31b-it:free` (respaldo de otro proveedor)
+
+La lista se cambia sin tocar código con el secreto `OPENROUTER_MODELOS` (separados por comas). La llave vive en el secreto `OPENROUTER_API_KEY` de Supabase y, en local, en `.env`, que Git ignora.
+
+## Pruebas locales
 
 ```bash
-createdb amparo_prueba && psql -d amparo_prueba -v ON_ERROR_STOP=1 -f db/schema.sql -f db/pruebas.sql
+createdb amparo_prueba && psql -d amparo_prueba -v ON_ERROR_STOP=1 -f db/auth_local.sql -f supabase/migrations/20261210120000_esquema.sql -f db/pruebas.sql
 ```
 
-## Cómo está pensada la base
+Comprueban accesos por despacho y rol, alta, registro de usuarios, personas y relaciones entre amparos, y el guardado del robot (carga inicial, novedades, síntesis pendientes, expediente no localizado).
 
-- **Accesos.** Cada usuario entra con su nombre de usuario o correo y su contraseña, que se guarda cifrada. Un despacho agrupa usuarios con rol de administrador, abogado o consulta. Fuera del administrador, cada usuario ve solo los expedientes que tiene asignados. La regla vive en la base (Row Level Security): aunque una pantalla falle, la consulta no devuelve expedientes ajenos.
-- **El expediente del PJF se guarda una vez.** `asuntos` lleva el número, el órgano y el tipo; `actuaciones` guarda acuerdos y promociones de todas las partes; `actuacion_fechas` guarda cada fecha (presentación, emisión, publicación y notificación a cada parte). Cada despacho lo sigue por su cuenta en `expedientes`, con sus plazos, notas y responsables privados.
-- **Todas las personas nombradas.** `personas` y `menciones` registran a cada persona física, moral o autoridad que aparece en una actuación, sea parte o no, con su calidad, el pasaje donde se le nombra y la fecha. La misma persona escrita de dos formas («JUAN PEREZ LOPEZ», «Juan Pérez López») se reconoce como una sola.
-- **Relaciones entre amparos.** `referencias` guarda los números de expediente que cita cada actuación. `detectar_relaciones()` cruza esas citas, las personas en común, el asunto de origen de una revisión o queja y los actos reclamados parecidos contra la misma autoridad, y asigna a cada relación un puntaje con la evidencia que la sustenta. Un usuario ve una relación solo si tiene acceso a los dos asuntos.
+## Despliegue
 
-## Pantallas del prototipo
-
-Inicio de sesión · Panel · Expedientes · Ficha del expediente · Alta de expediente · Audiencias y plazos · Usuarios y accesos · Alertas.
+- **Base y robot:** proyecto de Supabase `purcqpuwycrqccrfongr`. Migraciones en orden; la función se publica con `supabase functions deploy barrido-sise --no-verify-jwt` (la función hace su propia verificación: token de pg_cron o sesión del usuario).
+- **App:** Vercel publica la carpeta del repositorio, salvo lo que excluye `.vercelignore` (pruebas, migraciones, funciones y secretos); `vercel.json` sirve `app/index.html` en la raíz. `app/config.js` lleva la URL del proyecto y su llave publicable.
