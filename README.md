@@ -18,7 +18,7 @@ El usuario da de alta sus expedientes federales y la aplicación los consulta en
 
 1. **Alta.** El usuario elige el tipo de asunto, el juzgado o tribunal y el número. `alta_expediente()` crea el asunto (una sola vez aunque lo sigan varios despachos) y el seguimiento del despacho. La app pide en ese momento la primera lectura del SISE.
 2. **Primera lectura.** Se guardan todos los acuerdos publicados, con la síntesis completa de los cinco más recientes, más NEUN, acto reclamado, audiencias y suspensiones. Esa carga no cuenta como novedad.
-3. **Barridos de las 8:00 y las 19:00.** `pg_cron` llama a la Edge Function con un token guardado en Vault. El robot revisa cada asunto con monitoreo activo, de cuatro en cuatro, y guarda los acuerdos y resoluciones que no tenía. Si se le acaba el tiempo de la función, se vuelve a llamar con la misma corrida hasta terminar.
+3. **Barridos de las 8:00 y las 19:00.** `pg_cron` llama a la Edge Function con un token guardado en Vault. El robot revisa cada asunto con monitoreo activo, de cuatro en cuatro, y guarda los acuerdos y resoluciones que no tenía. Cada llamada trabaja unos 55 segundos y encadena la siguiente con la misma corrida. Si una llamada se corta, un rescate de pg_cron a los 15, 30 y 45 minutos de cada barrido retoma solo los expedientes que esa corrida dejó sin revisar.
 4. **Novedades.** Lo detectado después de la última vez que el usuario abrió el expediente aparece como «Nuevo». También hay un botón «Revisar ahora» por expediente.
 
 Lo que el SISE no publica no existe para el robot: un acuerdo sin publicar no aparece, y la síntesis es la del SISE, no el auto completo.

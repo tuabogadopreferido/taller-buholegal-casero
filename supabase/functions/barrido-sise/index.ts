@@ -17,7 +17,7 @@ const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ??
 const admin = createClient(SB_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
 
 const CONCURRENCIA = 4;          // expedientes consultados a la vez
-const PRESUPUESTO_MS = 110_000;   // margen frente al límite de tiempo de la Edge Function
+const PRESUPUESTO_MS = 55_000;    // amplio margen: una tanda lenta no debe rebasar el límite de 150 s
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -56,18 +56,22 @@ async function barridoCompleto(corrida: string, token: string) {
   const inicio = Date.now();
   let revisados = 0;
   while (Date.now() - inicio < PRESUPUESTO_MS) {
-    const { data, error } = await admin.rpc("robot_asuntos_pendientes", { p_corrida: corrida, p_limite: CONCURRENCIA * 2 });
+    const { data, error } = await admin.rpc("robot_asuntos_pendientes", { p_corrida: corrida, p_limite: CONCURRENCIA });
     if (error) { console.error(error); return; }
     if (!data?.length) { console.log(`barrido ${corrida} terminado: ${revisados} asuntos en esta tanda`); return; }
     await enParalelo(data as Pendiente[], CONCURRENCIA, revisarAsunto);
     revisados += data.length;
   }
   console.log(`barrido ${corrida}: ${revisados} asuntos; continúa en otra llamada`);
-  await fetch(`${SB_URL}/functions/v1/barrido-sise`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-barrido-token": token },
-    body: JSON.stringify({ corrida }),
-  });
+  // Si esta llamada falla, el rescate programado en pg_cron retoma la corrida.
+  try {
+    await fetch(`${SB_URL}/functions/v1/barrido-sise`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-barrido-token": token },
+      body: JSON.stringify({ corrida }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (e) { console.error("no se pudo encadenar el barrido", e); }
 }
 
 Deno.serve(async (req) => {
