@@ -46,3 +46,15 @@ Comprueban accesos por despacho y rol, alta, registro de usuarios, personas y re
 
 - **Base y robot:** proyecto de Supabase `purcqpuwycrqccrfongr`. Migraciones en orden; la función se publica con `supabase functions deploy barrido-sise --no-verify-jwt` (la función hace su propia verificación: token de pg_cron o sesión del usuario).
 - **App:** Vercel publica la carpeta del repositorio, salvo lo que excluye `.vercelignore` (pruebas, migraciones, funciones y secretos); `vercel.json` sirve `app/index.html` en la raíz. `app/config.js` lleva la URL del proyecto y su llave publicable.
+
+## Dónde vive el código (18-dic-2026)
+
+El código canónico está en `~/cerebro-legal/repos/Hackat-build/lawgic-amparo/`, clonado de GitHub. La copia que quedó en Drive (`LESSONS/CURSOS/Hackaton/Taller - Buho legal casero/`) es la del taller y ya no se edita.
+
+## Pruebas
+
+```bash
+deno test --allow-net supabase/functions/barrido-sise/tests/
+```
+
+Cubren el bloqueo del filtro de seguridad del SISE: esa página llega con HTTP 200 y antes se registraba como «no localizado». Ahora la revisión queda como `error` con `bloqueado: true`, el barrido se pausa sin encadenar otra tanda y el rescate de pg_cron lo retoma a los 15 minutos.

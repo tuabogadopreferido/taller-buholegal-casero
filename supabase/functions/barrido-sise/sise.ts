@@ -28,14 +28,34 @@ export interface Expediente {
   datos: Record<string, string | string[]>; acuerdos: Acuerdo[]; resoluciones: Resolucion[];
 }
 
+// El filtro de seguridad (WAF) del CJF responde HTTP 200 con una página de ~600 bytes
+// titulada «Solicitud HTTP Bloqueada». No es un expediente inexistente: es la fuente caída.
+// No se reintenta ni se rodea (cambiar user-agent, etc.): es una política del sitio.
+export class SiseBloqueado extends Error {
+  constructor(public soporte: string | null) {
+    super(`El SISE bloqueó la consulta (filtro de seguridad del CJF${soporte ? `, ID de soporte ${soporte}` : ""})`);
+    this.name = "SiseBloqueado";
+  }
+}
+export function detectarBloqueo(html: string): SiseBloqueado | null {
+  const t = txt(html);
+  if (!/Solicitud HTTP Bloqueada|ACCESO DENEGADO/i.test(t)) return null;
+  const id = t.match(/(?:support|soporte)[^0-9]{0,40}(\d{6,})/i)?.[1] ?? t.match(/\b(\d{15,})\b/)?.[1] ?? null;
+  return new SiseBloqueado(id);
+}
+
 async function get(url: string, intentos = 3): Promise<string> {
   let ultimo: unknown;
   for (let i = 0; i < intentos; i++) {
     try {
       const r = await fetch(url, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(45_000) });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return await r.text();
+      const h = await r.text();
+      const b = detectarBloqueo(h);
+      if (b) throw b;
+      return h;
     } catch (e) {
+      if (e instanceof SiseBloqueado) throw e;
       ultimo = e;
       await new Promise((ok) => setTimeout(ok, 1500 * (i + 1)));
     }

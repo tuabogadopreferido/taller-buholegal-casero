@@ -276,7 +276,8 @@ async function revisarAhora(e) {
     try { m = (await error.context.json()).error || m; } catch { /* sin cuerpo */ }
     toast(m);
   } else if (data) {
-    toast(data.resultado === "no_localizado" ? "El expediente no aparece en el SISE con ese órgano y tipo."
+    toast(data.bloqueado ? "El SISE rechazó la consulta por su filtro de seguridad. Se reintentará en el próximo barrido."
+      : data.resultado === "no_localizado" ? "El expediente no aparece en el SISE con ese órgano y tipo."
       : data.resultado === "error" ? "El SISE no respondió; se reintentará en el próximo barrido."
       : data.carga_inicial ? `Listo: ${data.nuevas} acuerdos cargados del SISE.`
       : data.nuevas ? `${data.nuevas} acuerdo${data.nuevas > 1 ? "s" : ""} nuevo${data.nuevas > 1 ? "s" : ""}.` : "Sin movimientos nuevos.");

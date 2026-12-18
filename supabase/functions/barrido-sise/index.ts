@@ -39,17 +39,20 @@ async function guardar(asunto: string, resultado: string, iniciada: string, dato
 export async function revisarAsunto(a: Pendiente) {
   const iniciada = new Date().toISOString();
   const l = await leerAsunto(a);
-  return guardar(a.asunto_id, l.resultado, iniciada, l.datos, l.actuaciones, l.error);
+  const g = await guardar(a.asunto_id, l.resultado, iniciada, l.datos, l.actuaciones, l.error);
+  return { ...g, bloqueado: l.bloqueado ?? false, error: l.error };
 }
 
-async function enParalelo<T>(items: T[], n: number, fn: (x: T) => Promise<unknown>) {
+async function enParalelo<T, R>(items: T[], n: number, fn: (x: T) => Promise<R>): Promise<R[]> {
   let i = 0;
+  const salida: R[] = [];
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
     while (i < items.length) {
       const x = items[i++];
-      try { await fn(x); } catch (e) { console.error("revisión fallida", e); }
+      try { salida.push(await fn(x)); } catch (e) { console.error("revisión fallida", e); }
     }
   }));
+  return salida;
 }
 
 async function barridoCompleto(corrida: string, token: string) {
@@ -59,8 +62,14 @@ async function barridoCompleto(corrida: string, token: string) {
     const { data, error } = await admin.rpc("robot_asuntos_pendientes", { p_corrida: corrida, p_limite: CONCURRENCIA });
     if (error) { console.error(error); return; }
     if (!data?.length) { console.log(`barrido ${corrida} terminado: ${revisados} asuntos en esta tanda`); return; }
-    await enParalelo(data as Pendiente[], CONCURRENCIA, revisarAsunto);
+    const r = await enParalelo(data as Pendiente[], CONCURRENCIA, revisarAsunto);
     revisados += data.length;
+    if (r.some((x) => x.bloqueado)) {
+      // El WAF del SISE rechaza las consultas: se corta la tanda sin encadenar otra.
+      // Lo que quedó pendiente lo retoma el rescate de pg_cron 15 minutos después.
+      console.warn(`barrido ${corrida}: el SISE bloqueó las consultas tras ${revisados} asuntos; se pausa`);
+      return;
+    }
   }
   console.log(`barrido ${corrida}: ${revisados} asuntos; continúa en otra llamada`);
   // Si esta llamada falla, el rescate programado en pg_cron retoma la corrida.
