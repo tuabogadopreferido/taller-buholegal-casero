@@ -50,6 +50,8 @@ export async function revisarAsunto(a: Pendiente) {
 }
 
 interface FolioPendiente { folio_id: string; folio: string }
+// Pausa entre tandas de dos folios: el portal corta la conexión cuando recibe consultas seguidas.
+const PAUSA_FOLIOS_MS = 1500;
 
 export async function revisarFolio(f: FolioPendiente) {
   let datos: unknown = null, error: string | null = null, bloqueado = false;
@@ -87,7 +89,12 @@ async function barridoCompleto(corrida: string, token: string) {
     const r = await enParalelo(data as FolioPendiente[], 2, revisarFolio);
     const turnados = r.filter((x) => x.estado === "turnado" && x.expediente_id).length;
     if (turnados) console.log(`barrido ${corrida}: ${turnados} folio(s) turnado(s), expediente dado de alta`);
-    if (r.some((x) => x.bloqueado)) { console.warn(`barrido ${corrida}: el portal del PJF bloqueó la consulta de folios`); break; }
+    // Si el portal bloquea o deja de responder no se insiste: lo pendiente lo retoma el rescate.
+    if (r.some((x) => x.bloqueado || x.error)) {
+      console.warn(`barrido ${corrida}: el portal del PJF no respondió la consulta de folios; se pausa`);
+      break;
+    }
+    await new Promise((ok) => setTimeout(ok, PAUSA_FOLIOS_MS));
   }
 
   // 2. Expedientes en el SISE.

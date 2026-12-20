@@ -418,7 +418,7 @@ async function revisarAhora(e) {
 // ---------- alta ----------
 async function cargarOrganos() {
   if (estado.organos) return estado.organos;
-  const { data, error } = await sb.from("organos").select("id,nombre,tipo,circuito_id").eq("activo", true).order("circuito_id").order("nombre").limit(2000);
+  const { data, error } = await sb.from("organos").select("id,nombre,tipo,circuito_id,circuitos(nombre)").eq("activo", true).order("circuito_id").order("nombre").limit(2000);
   if (error) throw error;
   return (estado.organos = data);
 }
@@ -454,7 +454,7 @@ async function abrirAlta(pre = {}) {
     const tipo = $("[name=tipo]").value, q = sinAcentos($("#org-q").value).split(/\s+/).filter(Boolean);
     const sel = $("[name=organo]").value;
     const ops = organos.filter((o) => ORGANO_POR_TIPO[tipo].includes(o.tipo) && q.every((w) => sinAcentos(o.nombre).includes(w))).slice(0, 40);
-    $("#org-ops").innerHTML = ops.map((o) => `<div data-id="${o.id}" class="${String(o.id) === sel ? "sel" : ""}">${esc(o.nombre)}<small>Circuito ${o.circuito_id} · SISE ${o.id}</small></div>`).join("") || `<div class="t-sub">Sin coincidencias.</div>`;
+    $("#org-ops").innerHTML = ops.map((o) => `<div data-id="${o.id}" class="${String(o.id) === sel ? "sel" : ""}">${esc(o.nombre)}<small>${esc(o.circuitos?.nombre || "Sin circuito")} · SISE ${o.id}</small></div>`).join("") || `<div class="t-sub">Sin coincidencias.</div>`;
     $$("#org-ops [data-id]").forEach((d) => d.addEventListener("click", () => { $("[name=organo]").value = d.dataset.id; $("#org-q").value = d.firstChild.textContent; pintar(); }));
   };
   $("#org-q").addEventListener("input", () => { $("[name=organo]").value = ""; pintar(); });

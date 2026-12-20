@@ -28,6 +28,7 @@ CREATE TABLE folios (
   organo_id         integer REFERENCES organos(id), -- órgano del catálogo, cuando el nombre coincide
   expediente_id     uuid REFERENCES expedientes(id) ON DELETE SET NULL,   -- seguimiento creado al turnarse
   pendiente_de      text,                           -- por qué no se pudo crear el expediente solo
+  fallo_consulta    boolean NOT NULL DEFAULT false, -- la última consulta al portal no obtuvo respuesta
   ultima_revision_en timestamptz,
   ultimo_error      text,
   turnado_en        timestamptz,                    -- cuándo lo detectó el robot
@@ -37,7 +38,7 @@ CREATE TABLE folios (
   archivado_en      timestamptz,
   UNIQUE (despacho_id, folio)
 );
-CREATE INDEX folios_pendientes_idx ON folios (ultima_revision_en) WHERE estado <> 'turnado' AND archivado_en IS NULL;
+CREATE INDEX folios_pendientes_idx ON folios (ultima_revision_en) WHERE expediente_id IS NULL AND archivado_en IS NULL;
 
 ALTER TABLE folios ENABLE ROW LEVEL SECURITY;
 CREATE POLICY folios_ver ON folios FOR SELECT TO authenticated USING (es_miembro(despacho_id));
@@ -139,14 +140,21 @@ BEGIN
   UPDATE folios SET expediente_id = p_expediente, pendiente_de = NULL, visto_en = now() WHERE id = p_folio;
 END $$;
 
--- Folios que el robot debe consultar en esta corrida: los que aún no están turnados.
+-- Cola del robot. Entra todo folio sin expediente que no esté archivado:
+--   · el que sigue sin turno o que el portal no reconoce;
+--   · el turnado cuyo expediente no se pudo dar de alta (órgano que no está en el catálogo o
+--     límite del plan): se reintenta en cada barrido y pasa solo en cuanto se pueda. El turnado
+--     a un asunto que la aplicación no vigila sale de la cola: ese lo termina el usuario.
+-- Un folio cuya consulta falló (portal caído) sigue en la cola de la misma corrida, para que
+-- el rescate de los 15 minutos lo reintente.
 CREATE FUNCTION robot_folios_pendientes(p_corrida timestamptz, p_limite integer DEFAULT 200, p_folio uuid DEFAULT NULL)
 RETURNS TABLE (folio_id uuid, folio text)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, extensions AS $$
   SELECT f.id, f.folio FROM folios f
    WHERE (p_folio IS NOT NULL AND f.id = p_folio)
-      OR (p_folio IS NULL AND f.estado <> 'turnado' AND f.archivado_en IS NULL
-          AND (f.ultima_revision_en IS NULL OR f.ultima_revision_en < p_corrida))
+      OR (p_folio IS NULL AND f.archivado_en IS NULL AND f.expediente_id IS NULL
+          AND (f.estado <> 'turnado' OR tipo_desde_portal(f.tipo_asunto_pjf) IS NOT NULL)
+          AND (f.ultima_revision_en IS NULL OR f.ultima_revision_en < p_corrida OR f.fallo_consulta))
    ORDER BY f.ultima_revision_en NULLS FIRST
    LIMIT p_limite
 $$;
@@ -171,14 +179,15 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION 'Folio inexistente'; END IF;
 
   IF p_error IS NOT NULL OR p_datos IS NULL THEN
-    UPDATE folios SET ultima_revision_en = now(), ultimo_error = coalesce(p_error, 'Sin respuesta del portal') WHERE id = p_folio;
+    UPDATE folios SET ultima_revision_en = now(), fallo_consulta = true,
+           ultimo_error = coalesce(p_error, 'Sin respuesta del portal') WHERE id = p_folio;
     RETURN jsonb_build_object('estado', f.estado, 'error', true);
   END IF;
 
   v_estado := (p_datos->>'estado')::estado_folio;
   -- Un folio ya turnado no retrocede por una respuesta vacía del portal.
   IF f.estado = 'turnado' AND v_estado <> 'turnado' THEN
-    UPDATE folios SET ultima_revision_en = now(), ultimo_error = NULL WHERE id = p_folio;
+    UPDATE folios SET ultima_revision_en = now(), ultimo_error = NULL, fallo_consulta = false WHERE id = p_folio;
     RETURN jsonb_build_object('estado', 'turnado', 'expediente_id', f.expediente_id);
   END IF;
 
@@ -192,6 +201,7 @@ BEGIN
     numero_expediente = coalesce(nullif(p_datos->>'expediente', ''), numero_expediente),
     datos_portal      = coalesce(p_datos->'campos', datos_portal),
     ultima_revision_en = now(),
+    fallo_consulta    = false,
     ultimo_error      = CASE WHEN v_estado = 'no_encontrado' THEN nullif(p_datos->>'aviso', '') END,
     turnado_en        = CASE WHEN v_estado = 'turnado' THEN coalesce(turnado_en, now()) ELSE turnado_en END
    WHERE id = p_folio

@@ -53,9 +53,19 @@ Cuando la demanda ya se presentó por el Portal de Servicios en Línea y todaví
 
 - Mientras el portal no informe órgano ni expediente, el folio queda como «Presentada, sin turno todavía».
 - Cuando ya fue turnada, `robot_guardar_folio()` crea el asunto y el expediente del despacho, y en la misma corrida el SISE hace la primera lectura.
-- Si el órgano no coincide con el catálogo o el asunto no es un amparo, el folio queda como «Turnado · falta completar el alta» y el usuario lo termina desde la app, con los datos ya llenos.
+- Si el asunto no es de los que vigila la aplicación (un juicio oral mercantil, por ejemplo), el folio queda como «Turnado · falta completar el alta» y el usuario lo termina desde la app, con los datos ya llenos.
+- Si el órgano no está en el catálogo o el despacho llegó al límite de su plan, el folio también queda así, pero el robot lo reintenta en cada barrido y da de alta el expediente en cuanto se puede.
+- Si el portal no responde, el robot deja de consultar folios en esa llamada y el rescate de los 15 minutos los retoma. Entre tandas de dos folios hay una pausa de 1.5 s: el 19-dic-2026 el portal dejó de aceptar conexiones después de unas 90 consultas seguidas hechas a mano.
 
 Piezas: `supabase/migrations/20261219120000_folios.sql`, `supabase/functions/barrido-sise/folio.ts`, la sección «Folios sin expediente» de `app/app.js`.
+
+## Catálogo de órganos completo (19-dic-2026)
+
+El alta automática cruza el nombre del órgano que da el portal con el catálogo de la base. El catálogo original traía 622 órganos de 14 circuitos: el levantamiento recorrió los grupos 1 a 32 del SISE, y el SISE no numera así sus circuitos (el Décimo Primero es el grupo 41, el Trigésimo Segundo el 109). Un folio turnado en Michoacán, Oaxaca o Hidalgo se habría quedado sin alta.
+
+- `supabase/migrations/20261219130000_organos_completos.sql` agrega los 389 órganos que faltaban (quedan 1,013: 845 vigentes), nombra bien los 32 circuitos y los centros auxiliares, y guarda el número de circuito en `circuitos.numero`. `circuitos.id` sigue siendo el id del grupo en el SISE.
+- `supabase/herramientas/catalogo_sise.py` vuelve a levantar el catálogo (`bajar`) y escribe la migración con lo que falte (`migrar`).
+- El cruce es por nombre exacto, sin acentos ni signos. En una muestra de 7 folios turnados, los 7 nombres del portal coinciden con el SISE letra por letra. No se usa parecido aproximado: vigilar el juzgado equivocado es peor que pedir el dato.
 
 ## Dónde vive el código (18-dic-2026)
 
@@ -67,6 +77,10 @@ El código canónico está en `~/cerebro-legal/repos/Hackat-build/lawgic-amparo/
 deno test --allow-net supabase/functions/barrido-sise/tests/
 ```
 
-La migración de folios se prueba en un PostgreSQL local con `supabase/tests/folios.sql` (alta, turno, alta automática del expediente, reglas por fila). Hace falta simular antes el esquema `auth` y los roles `anon`, `authenticated` y `service_role`.
+```bash
+bash supabase/tests/probar.sh
+```
+
+Monta un PostgreSQL temporal, aplica las migraciones en orden (sin pg_cron, pg_net ni Vault, que solo existen en Supabase) y corre `supabase/tests/folios.sql` (alta, turno, alta automática, reintentos, reglas por fila) y `supabase/tests/organos.sql` (circuitos, nombres únicos, cruce con nombres reales del portal). Falla si alguna comprobación devuelve «f».
 
 Cubren el bloqueo del filtro de seguridad del SISE: esa página llega con HTTP 200 y antes se registraba como «no localizado». Ahora la revisión queda como `error` con `bloqueado: true`, el barrido se pausa sin encadenar otra tanda y el rescate de pg_cron lo retoma a los 15 minutos.
