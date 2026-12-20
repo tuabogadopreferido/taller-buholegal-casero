@@ -5,11 +5,17 @@
 //     SISE todos los asuntos con monitoreo activo. Responde de inmediato y trabaja en segundo
 //     plano; si se le acaba el tiempo, se vuelve a llamar con la misma corrida.
 //   * Desde la app: `Authorization: Bearer <sesión del usuario>` y {asunto_id}. Revisa ese
-//     asunto en ese momento, solo si el usuario tiene acceso a él.
+//     asunto en ese momento, solo si el usuario tiene acceso a él. Con {folio_id} consulta
+//     ese folio de presentación.
+// Además de los expedientes, el robot sigue los FOLIOS de demandas presentadas que aún no
+// tienen expediente («Consulta tu Folio» del Portal de Servicios en Línea). Cuando el portal
+// informa el órgano y el número, robot_guardar_folio() da de alta el expediente y, en la misma
+// corrida, el SISE hace su primera lectura.
 // Todo lo que encuentra se guarda con robot_guardar_revision() en una sola transacción.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { leerAsunto, type Pendiente } from "./revision.ts";
+import { consultarFolio } from "./folio.ts";
 
 const SB_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ??
@@ -43,6 +49,19 @@ export async function revisarAsunto(a: Pendiente) {
   return { ...g, bloqueado: l.bloqueado ?? false, error: l.error };
 }
 
+interface FolioPendiente { folio_id: string; folio: string }
+
+export async function revisarFolio(f: FolioPendiente) {
+  let datos: unknown = null, error: string | null = null, bloqueado = false;
+  try { datos = await consultarFolio(f.folio); } catch (e) {
+    error = String((e as Error).message ?? e).slice(0, 500);
+    bloqueado = (e as Error).name === "SiseBloqueado";
+  }
+  const { data, error: e } = await admin.rpc("robot_guardar_folio", { p_folio: f.folio_id, p_datos: datos, p_error: error });
+  if (e) throw new Error(`No se pudo guardar el folio: ${e.message}`);
+  return { ...(data as { estado: string; expediente_id?: string | null; asunto_id?: string; pendiente_de?: string }), bloqueado, error };
+}
+
 async function enParalelo<T, R>(items: T[], n: number, fn: (x: T) => Promise<R>): Promise<R[]> {
   let i = 0;
   const salida: R[] = [];
@@ -58,6 +77,20 @@ async function enParalelo<T, R>(items: T[], n: number, fn: (x: T) => Promise<R>)
 async function barridoCompleto(corrida: string, token: string) {
   const inicio = Date.now();
   let revisados = 0;
+
+  // 1. Folios sin expediente. Van primero: son pocos, y el que resulte turnado crea un
+  //    asunto que el paso 2 lee en el SISE en esta misma corrida.
+  while (Date.now() - inicio < PRESUPUESTO_MS) {
+    const { data, error } = await admin.rpc("robot_folios_pendientes", { p_corrida: corrida, p_limite: 2 });
+    if (error) { console.error(error); break; }
+    if (!data?.length) break;
+    const r = await enParalelo(data as FolioPendiente[], 2, revisarFolio);
+    const turnados = r.filter((x) => x.estado === "turnado" && x.expediente_id).length;
+    if (turnados) console.log(`barrido ${corrida}: ${turnados} folio(s) turnado(s), expediente dado de alta`);
+    if (r.some((x) => x.bloqueado)) { console.warn(`barrido ${corrida}: el portal del PJF bloqueó la consulta de folios`); break; }
+  }
+
+  // 2. Expedientes en el SISE.
   while (Date.now() - inicio < PRESUPUESTO_MS) {
     const { data, error } = await admin.rpc("robot_asuntos_pendientes", { p_corrida: corrida, p_limite: CONCURRENCIA });
     if (error) { console.error(error); return; }
@@ -103,13 +136,31 @@ Deno.serve(async (req) => {
   const jwt = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
   const { data: u } = await admin.auth.getUser(jwt);
   if (!u?.user) return json({ error: "Inicia sesión" }, 401);
-  const asuntoId = body.asunto_id;
-  if (typeof asuntoId !== "string") return json({ error: "Falta asunto_id" }, 400);
-
   const usuario = createClient(SB_URL, req.headers.get("apikey") ?? SERVICE_KEY, {
     global: { headers: { Authorization: `Bearer ${jwt}` } },
     auth: { persistSession: false, autoRefreshToken: false },
   });
+
+  // 2a. Consulta inmediata de un folio de presentación
+  if (typeof body.folio_id === "string") {
+    const { data: f } = await usuario.from("folios").select("id, folio, ultima_revision_en").eq("id", body.folio_id).maybeSingle();
+    if (!f) return json({ error: "No tienes acceso a ese folio" }, 403);
+    if (f.ultima_revision_en && Date.now() - Date.parse(f.ultima_revision_en) < 60_000) {
+      return json({ error: "Este folio se consultó hace menos de un minuto" }, 429);
+    }
+    const r = await revisarFolio({ folio_id: f.id, folio: f.folio });
+    // Si quedó turnado y con expediente, se hace de una vez la primera lectura del SISE.
+    if (r.asunto_id) {
+      const { data: p } = await admin.rpc("robot_asuntos_pendientes", { p_corrida: new Date().toISOString(), p_limite: 1, p_asunto: r.asunto_id });
+      if (p?.length) { try { await revisarAsunto(p[0] as Pendiente); } catch (e) { console.error("primera lectura fallida", e); } }
+    }
+    return json(r);
+  }
+
+  // 2b. Revisión inmediata de un expediente
+  const asuntoId = body.asunto_id;
+  if (typeof asuntoId !== "string") return json({ error: "Falta asunto_id o folio_id" }, 400);
+
   const { data: visible } = await usuario.from("asuntos").select("id, ultima_revision_en").eq("id", asuntoId).maybeSingle();
   if (!visible) return json({ error: "No tienes acceso a ese expediente" }, 403);
   if (visible.ultima_revision_en && Date.now() - Date.parse(visible.ultima_revision_en) < 60_000) {

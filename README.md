@@ -47,6 +47,16 @@ Comprueban accesos por despacho y rol, alta, registro de usuarios, personas y re
 - **Base y robot:** proyecto de Supabase `purcqpuwycrqccrfongr`. Migraciones en orden; la función se publica con `supabase functions deploy barrido-sise --no-verify-jwt` (la función hace su propia verificación: token de pg_cron o sesión del usuario).
 - **App:** Vercel publica la carpeta del repositorio, salvo lo que excluye `.vercelignore` (pruebas, migraciones, funciones y secretos); `vercel.json` sirve `app/index.html` en la raíz. `app/config.js` lleva la URL del proyecto y su llave publicable.
 
+## Segunda función: seguimiento por folio (19-dic-2026)
+
+Cuando la demanda ya se presentó por el Portal de Servicios en Línea y todavía no hay número de expediente, se da de alta el **folio del acuse**. El robot consulta «Consulta tu Folio» del portal (pública, sin sesión ni captcha) en cada barrido, antes de leer el SISE.
+
+- Mientras el portal no informe órgano ni expediente, el folio queda como «Presentada, sin turno todavía».
+- Cuando ya fue turnada, `robot_guardar_folio()` crea el asunto y el expediente del despacho, y en la misma corrida el SISE hace la primera lectura.
+- Si el órgano no coincide con el catálogo o el asunto no es un amparo, el folio queda como «Turnado · falta completar el alta» y el usuario lo termina desde la app, con los datos ya llenos.
+
+Piezas: `supabase/migrations/20261219120000_folios.sql`, `supabase/functions/barrido-sise/folio.ts`, la sección «Folios sin expediente» de `app/app.js`.
+
 ## Dónde vive el código (18-dic-2026)
 
 El código canónico está en `~/cerebro-legal/repos/Hackat-build/lawgic-amparo/`, clonado de GitHub. La copia que quedó en Drive (`LESSONS/CURSOS/Hackaton/Taller - Buho legal casero/`) es la del taller y ya no se edita.
@@ -56,5 +66,7 @@ El código canónico está en `~/cerebro-legal/repos/Hackat-build/lawgic-amparo/
 ```bash
 deno test --allow-net supabase/functions/barrido-sise/tests/
 ```
+
+La migración de folios se prueba en un PostgreSQL local con `supabase/tests/folios.sql` (alta, turno, alta automática del expediente, reglas por fila). Hace falta simular antes el esquema `auth` y los roles `anon`, `authenticated` y `service_role`.
 
 Cubren el bloqueo del filtro de seguridad del SISE: esa página llega con HTTP 200 y antes se registraba como «no localizado». Ahora la revisión queda como `error` con `bloqueado: true`, el barrido se pausa sin encadenar otra tanda y el rescate de pg_cron lo retoma a los 15 minutos.

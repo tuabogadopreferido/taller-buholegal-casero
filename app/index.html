@@ -168,7 +168,7 @@ tbody tr{cursor:pointer}tbody tr:hover{background:#FAFBFE}tbody tr:last-child td
     <div>
       <div class="chip-dark"><i></i> Revisión del SISE a las 8:00 y a las 19:00</div>
       <h1>Tus amparos, vigilados <span class="grad-text">cada mañana y cada tarde</span></h1>
-      <p>Da de alta tus expedientes federales una sola vez. Lawgic Amparo consulta el SISE del Poder Judicial de la Federación dos veces al día y te muestra cada acuerdo nuevo.</p>
+      <p>Da de alta tus expedientes federales una sola vez. Lawgic Amparo consulta el SISE del Poder Judicial de la Federación dos veces al día y te muestra cada acuerdo nuevo. Si acabas de presentar la demanda y solo tienes el folio del acuse, lo sigue hasta que la turnan y da de alta el expediente por ti.</p>
     </div>
     <div class="hero-stats">
       <div><b>Juzgados y tribunales</b><span>622 órganos del PJF</span></div>
@@ -203,6 +203,7 @@ tbody tr{cursor:pointer}tbody tr:hover{background:#FAFBFE}tbody tr:last-child td
     <div class="ws"><div class="av" id="ws-av">D</div><div><select id="ws-sel"></select><small id="ws-rol"></small></div></div>
     <nav class="nav">
       <a data-ruta="expedientes" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Expedientes<span class="count" id="nav-total">0</span></a>
+      <a data-ruta="folios"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>Folios sin expediente<span class="count hidden" id="nav-fol">0</span></a>
       <a data-ruta="novedades"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>Novedades<span class="count hidden" id="nav-nov">0</span></a>
     </nav>
     <div class="robot"><b>Revisión automática</b>El robot consulta el SISE todos los días a las 8:00 y a las 19:00 (hora del centro).<br><span id="robot-ult"></span></div>
@@ -212,7 +213,7 @@ tbody tr{cursor:pointer}tbody tr:hover{background:#FAFBFE}tbody tr:last-child td
     <div class="topbar">
       <div class="search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg><input id="buscar" placeholder="Buscar por número, órgano, nombre o acto reclamado"></div>
       <div class="sp"></div>
-      <button class="btn btn-dark" id="btn-alta">+ Alta de expediente</button>
+      <button class="btn btn-dark" id="btn-alta">+ Alta</button>
     </div>
     <div id="vista"></div>
   </main>

@@ -7,7 +7,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const TZ = "America/Mexico_City";
 
-const estado = { usuario: null, perfil: null, despachos: [], despacho: null, expedientes: [], organos: null, ruta: "expedientes", detalle: null, filtro: "" };
+const estado = { usuario: null, perfil: null, despachos: [], despacho: null, expedientes: [], folios: [], organos: null, ruta: "expedientes", detalle: null, filtro: "" };
 
 // ---------- utilidades ----------
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -92,7 +92,7 @@ async function entrar(usuario) {
   $("#ws-sel").innerHTML = estado.despachos.map((d) => `<option value="${d.id}">${esc(d.nombre)}</option>`).join("");
   if (estado.despacho) $("#ws-sel").value = estado.despacho.id;
   pintarDespacho();
-  await cargarExpedientes();
+  await Promise.all([cargarExpedientes(), cargarFolios()]);
   ir(location.hash.slice(1) || "expedientes");
 }
 function pintarDespacho() {
@@ -104,7 +104,7 @@ function pintarDespacho() {
 $("#ws-sel").addEventListener("change", async (e) => {
   estado.despacho = estado.despachos.find((d) => d.id === e.target.value);
   localStorage.setItem("lawgic.despacho", estado.despacho.id);
-  pintarDespacho(); await cargarExpedientes(); ir("expedientes");
+  pintarDespacho(); await Promise.all([cargarExpedientes(), cargarFolios()]); ir("expedientes");
 });
 async function cargarExpedientes() {
   if (!estado.despacho) { estado.expedientes = []; return; }
@@ -118,6 +118,17 @@ async function cargarExpedientes() {
   $("#robot-ult").textContent = ult ? `Última revisión: ${fechaHora(ult)}` : "Aún no hay revisiones.";
 }
 
+async function cargarFolios() {
+  if (!estado.despacho) { estado.folios = []; return; }
+  const { data, error } = await sb.from("folios").select("*").eq("despacho_id", estado.despacho.id).is("archivado_en", null).order("creado_en", { ascending: false });
+  // Si la base aún no tiene la tabla (migración sin aplicar), la sección queda vacía sin estorbar.
+  estado.folios = error ? [] : data || [];
+  estado.foliosError = error ? error.message : null;
+  const n = estado.folios.filter((f) => f.estado !== "turnado" || !f.visto_en).length;
+  $("#nav-fol").textContent = n; $("#nav-fol").classList.toggle("hidden", !n);
+}
+const foliosPorAvisar = () => estado.folios.filter((f) => f.estado === "turnado" && !f.visto_en);
+
 // ---------- rutas ----------
 function ir(ruta) {
   const [base, id] = ruta.split("/");
@@ -126,6 +137,7 @@ function ir(ruta) {
   if (location.hash.slice(1) !== ruta) history.replaceState(null, "", "#" + ruta);
   if (base === "exp" && id) return verExpediente(id);
   if (base === "novedades") return verNovedades();
+  if (base === "folios") return verFolios();
   return verExpedientes();
 }
 $$(".nav a").forEach((a) => a.addEventListener("click", () => ir(a.dataset.ruta)));
@@ -149,6 +161,7 @@ function verExpedientes() {
   <div class="page">
     <div class="page-head"><div><div class="eyebrow">${esc(estado.despacho?.nombre || "")}</div><h1>Expedientes</h1>
       <p>Cada expediente se revisa en el SISE a las 8:00 y a las 19:00. Lo nuevo aparece marcado hasta que lo abres.</p></div></div>
+    ${foliosPorAvisar().map((f) => `<div class="msg ok" style="cursor:pointer" data-folio-aviso="${f.id}"><b>El folio ${esc(f.folio)} ya fue turnado:</b> expediente ${esc(f.numero_expediente || "")} · ${esc(f.organo_nombre || "")}. ${f.expediente_id ? "Ya está dado de alta y en monitoreo." : "Falta completar el alta."}</div>`).join("")}
     <div class="kpis">
       <div class="card kpi"><div class="lbl">Expedientes vigilados</div><div class="val">${estado.expedientes.filter((e) => e.monitoreo_activo).length}</div></div>
       <div class="card kpi"><div class="lbl">Con acuerdos nuevos</div><div class="val">${nov}</div></div>
@@ -167,11 +180,127 @@ function verExpedientes() {
     </div>
   </div>`;
   $$("tbody tr[data-id]").forEach((tr) => tr.addEventListener("click", () => ir("exp/" + tr.dataset.id)));
+  $$("[data-folio-aviso]").forEach((el) => el.addEventListener("click", () => ir("folios")));
 }
 function proximaRevision() {
   const ahora = new Date(new Date().toLocaleString("en-US", { timeZone: TZ }));
   const h = ahora.getHours();
   return h < 8 ? "8:00 <small>hoy</small>" : h < 19 ? "19:00 <small>hoy</small>" : "8:00 <small>mañana</small>";
+}
+
+// ---------- folios sin expediente ----------
+function estadoFolio(f) {
+  if (f.estado === "turnado") return f.expediente_id
+    ? `<span class="pill p-green"><i></i>Turnado · expediente ${esc(f.numero_expediente || "")}</span>`
+    : `<span class="pill p-amber"><i></i>Turnado · falta completar el alta</span>`;
+  if (!f.ultima_revision_en) return `<span class="pill p-blue"><i></i>En espera de la primera consulta</span>`;
+  if (f.estado === "no_encontrado") return `<span class="pill p-red"><i></i>El portal no reconoce el folio</span>`;
+  return `<span class="pill p-amber"><i></i>Presentada, sin turno todavía</span>`;
+}
+async function verFolios() {
+  const puede = estado.despacho && estado.despacho.rol !== "consulta";
+  const fs = estado.folios;
+  $("#vista").innerHTML = `
+  <div class="page">
+    <div class="page-head"><div><div class="eyebrow">${esc(estado.despacho?.nombre || "")}</div><h1>Folios sin expediente</h1>
+      <p>Demandas presentadas por el Portal de Servicios en Línea que todavía no tienen número. El robot consulta cada folio a las 8:00 y a las 19:00; cuando el portal informa el juzgado y el expediente, lo da de alta y empieza a vigilarlo en el SISE.</p></div>
+      ${puede ? '<div><button class="btn btn-dark" id="alta-folio">+ Seguir un folio</button></div>' : ""}</div>
+    ${estado.foliosError ? `<div class="msg err">No se pudieron leer los folios: ${esc(estado.foliosError)}</div>` : ""}
+    <div class="card">${fs.length ? `
+      <table><thead><tr><th>Folio</th><th style="width:26%">Presentación</th><th>Estado</th><th style="width:150px"></th></tr></thead><tbody>
+      ${fs.map((f) => `<tr>
+        <td><div class="exp-num">${esc(f.folio)}</div><div class="t-sub"><b style="color:var(--ink)">${esc(f.nombre_interno)}</b></div>${f.quejoso ? `<div class="t-sub">Quejoso: ${esc(f.quejoso)}</div>` : ""}</td>
+        <td><div class="t-ult">${f.fecha_registro ? fechaHora(f.fecha_registro) : '<span class="t-sub">Aún sin dato del portal</span>'}</div><div class="t-sub">${esc(f.occ || "")}</div></td>
+        <td>${estadoFolio(f)}
+          ${f.estado === "turnado" ? `<div class="t-sub">${esc(f.organo_nombre || "")}${f.tipo_asunto_pjf ? " · " + esc(f.tipo_asunto_pjf) : ""}</div>` : ""}
+          ${f.pendiente_de && !f.expediente_id ? `<div class="t-sub">${esc(f.pendiente_de)}</div>` : ""}
+          ${f.ultimo_error && f.estado !== "turnado" ? `<div class="t-sub">${esc(f.ultimo_error)}</div>` : ""}
+          <div class="t-sub">${f.ultima_revision_en ? "Consultado " + fechaHora(f.ultima_revision_en) : ""}</div></td>
+        <td><div style="display:flex;flex-direction:column;gap:6px;align-items:flex-end">
+          ${f.expediente_id ? `<button class="btn btn-sm btn-dark" data-abrir="${f.expediente_id}">Abrir expediente</button>` : ""}
+          ${f.estado === "turnado" && !f.expediente_id && puede ? `<button class="btn btn-sm btn-dark" data-completar="${f.id}">Completar alta</button>` : ""}
+          ${f.estado !== "turnado" ? `<button class="btn btn-sm btn-ghost" data-consultar="${f.id}">Consultar ahora</button>` : ""}
+          ${puede ? `<button class="btn btn-sm btn-ghost" data-archivar="${f.id}">${f.estado === "turnado" ? "Quitar de la lista" : "Dejar de seguir"}</button>` : ""}</div></td></tr>`).join("")}
+      </tbody></table>` : `<div class="vacio"><h3>No sigues ningún folio</h3>Cuando presentes una demanda y solo tengas el acuse, captura aquí su folio. La aplicación avisa en cuanto la turnan.<br><br>
+        ${puede ? '<button class="btn btn-dark" id="alta-folio-2">+ Seguir un folio</button>' : ""}</div>`}
+    </div>
+  </div>`;
+  const porId = (id) => estado.folios.find((f) => f.id === id);
+  $("#alta-folio")?.addEventListener("click", () => abrirAltaFolio());
+  $("#alta-folio-2")?.addEventListener("click", () => abrirAltaFolio());
+  $$("[data-abrir]").forEach((b) => b.addEventListener("click", () => ir("exp/" + b.dataset.abrir)));
+  $$("[data-consultar]").forEach((b) => b.addEventListener("click", () => consultarFolioAhora(porId(b.dataset.consultar), b)));
+  $$("[data-completar]").forEach((b) => b.addEventListener("click", () => {
+    const f = porId(b.dataset.completar);
+    abrirAlta({ folioId: f.id, numero: f.numero_expediente, nombre: f.nombre_interno, quejoso: f.quejoso, organoQ: f.organo_nombre, aviso: f.pendiente_de });
+  }));
+  $$("[data-archivar]").forEach((b) => b.addEventListener("click", async () => {
+    const { error } = await sb.rpc("folio_actualizar", { p_folio: b.dataset.archivar, p_archivar: true });
+    if (error) return toast(error.message);
+    await cargarFolios(); verFolios();
+  }));
+  // Al abrir la lista, los turnos nuevos dejan de anunciarse.
+  const nuevos = foliosPorAvisar();
+  if (nuevos.length) {
+    await Promise.all(nuevos.map((f) => sb.rpc("folio_actualizar", { p_folio: f.id, p_visto: true })));
+    cargarFolios();
+  }
+}
+async function consultarFolioAhora(f, btn) {
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Consultando'; }
+  const { data, error } = await sb.functions.invoke("barrido-sise", { body: { folio_id: f.id } });
+  if (error) {
+    let m = error.message;
+    try { m = (await error.context.json()).error || m; } catch { /* sin cuerpo */ }
+    toast(m);
+  } else if (data) {
+    toast(data.bloqueado ? "El portal del PJF rechazó la consulta por su filtro de seguridad. Se reintentará en el próximo barrido."
+      : data.error ? "El portal del PJF no respondió; se reintentará en el próximo barrido."
+      : data.estado === "turnado" ? (data.expediente_id ? "Ya fue turnado: el expediente quedó dado de alta." : "Ya fue turnado. Falta completar el alta.")
+      : data.estado === "no_encontrado" ? "El portal no reconoce ese folio. Revisa el número contra el acuse."
+      : "Presentada, sin turno todavía.");
+  }
+  await Promise.all([cargarFolios(), cargarExpedientes()]);
+  if (estado.ruta === "folios") verFolios();
+}
+const TABS_ALTA = (modo) => `<div class="tabs" style="margin-bottom:16px">
+  <button type="button" data-modo="exp" class="${modo === "exp" ? "on" : ""}">Tengo el número de expediente</button>
+  <button type="button" data-modo="folio" class="${modo === "folio" ? "on" : ""}">Solo tengo el folio del acuse</button></div>`;
+function abrirAltaFolio() {
+  if (!estado.despacho) return toast("Tu usuario no pertenece a ningún despacho.");
+  const root = $("#modal-root");
+  root.innerHTML = `<div class="overlay"><form class="modal" id="f-folio">
+    <div class="modal-h"><div><div class="eyebrow">Nuevo seguimiento</div><h2>Seguir un folio de presentación</h2></div><button type="button" class="x" id="cerrar">×</button></div>
+    <div class="modal-b">
+      ${TABS_ALTA("folio")}
+      <div id="alta-msg"></div>
+      <div class="grid-2">
+        <label class="field"><span>Folio del acuse</span><input class="input mono" name="folio" placeholder="10000001/2026" required pattern="\\s*\\d{1,9}/\\d{4}\\s*"></label>
+        <label class="field"><span>Nombre interno</span><input class="input" name="nombre" placeholder="Cliente · asunto" required></label>
+      </div>
+      <label class="field"><span>Quejoso (opcional)</span><input class="input" name="quejoso" placeholder="Nombre de la parte quejosa"></label>
+      <div class="t-sub">El folio está en el acuse de recepción del Portal de Servicios en Línea del PJF. Con él se consulta «Consulta tu Folio» hasta que aparezcan el juzgado y el número de expediente.</div>
+    </div>
+    <div class="modal-f"><button type="button" class="btn btn-ghost" id="cancelar">Cancelar</button><button class="btn btn-dark" id="alta-btn">Seguir el folio y consultarlo</button></div>
+  </form></div>`;
+  const cerrar = () => (root.innerHTML = "");
+  $("#cerrar").onclick = cerrar; $("#cancelar").onclick = cerrar;
+  $("[data-modo=exp]").addEventListener("click", () => abrirAlta());
+  $("#f-folio").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = new FormData(ev.target);
+    const btn = $("#alta-btn"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Guardando';
+    const { data: id, error } = await sb.rpc("alta_folio", {
+      p_despacho: estado.despacho.id, p_folio: String(f.get("folio")).trim(), p_nombre: String(f.get("nombre")).trim(),
+      p_quejoso: String(f.get("quejoso") || "").trim() || null,
+    });
+    if (error) { btn.disabled = false; btn.textContent = "Seguir el folio y consultarlo"; $("#alta-msg").innerHTML = `<div class="msg err">${esc(error.message)}</div>`; return; }
+    cerrar();
+    await cargarFolios();
+    ir("folios");
+    const nuevo = estado.folios.find((x) => x.id === id);
+    if (nuevo) consultarFolioAhora(nuevo);
+  });
 }
 
 // ---------- novedades ----------
@@ -294,26 +423,31 @@ async function cargarOrganos() {
   return (estado.organos = data);
 }
 const sinAcentos = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
-$("#btn-alta").addEventListener("click", async () => {
+$("#btn-alta").addEventListener("click", () => (estado.ruta === "folios" ? abrirAltaFolio() : abrirAlta()));
+// pre: datos de un folio ya turnado cuyo expediente no se pudo dar de alta solo.
+async function abrirAlta(pre = {}) {
   if (!estado.despacho) return toast("Tu usuario no pertenece a ningún despacho.");
   const root = $("#modal-root");
   root.innerHTML = `<div class="overlay"><form class="modal" id="f-alta">
     <div class="modal-h"><div><div class="eyebrow">Nuevo seguimiento</div><h2>Alta de expediente</h2></div><button type="button" class="x" id="cerrar">×</button></div>
     <div class="modal-b">
-      <div id="alta-msg"></div>
+      ${pre.folioId ? "" : TABS_ALTA("exp")}
+      <div id="alta-msg">${pre.aviso ? `<div class="msg info">${esc(pre.aviso)}. Elige el juzgado y el tipo de asunto para terminar el alta.</div>` : ""}</div>
       <label class="field"><span>Tipo de asunto</span><select class="input" name="tipo">${Object.entries(TIPOS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></label>
       <label class="field"><span>Juzgado o tribunal</span><input class="input" id="org-q" placeholder="Escribe: séptimo distrito administrativa jalisco" autocomplete="off">
         <div class="opciones" id="org-ops"></div><input type="hidden" name="organo"></label>
       <div class="grid-2">
-        <label class="field"><span>Número de expediente</span><input class="input mono" name="numero" placeholder="1132/2026" required pattern="\\d{1,6}/\\d{4}"></label>
-        <label class="field"><span>Nombre interno</span><input class="input" name="nombre" placeholder="Cliente · asunto" required></label>
+        <label class="field"><span>Número de expediente</span><input class="input mono" name="numero" placeholder="1132/2026" value="${esc(pre.numero || "")}" required pattern="\\d{1,6}/\\d{4}"></label>
+        <label class="field"><span>Nombre interno</span><input class="input" name="nombre" placeholder="Cliente · asunto" value="${esc(pre.nombre || "")}" required></label>
       </div>
-      <label class="field"><span>Quejoso (opcional)</span><input class="input" name="quejoso" placeholder="Nombre de la parte quejosa"></label>
+      <label class="field"><span>Quejoso (opcional)</span><input class="input" name="quejoso" placeholder="Nombre de la parte quejosa" value="${esc(pre.quejoso || "")}"></label>
     </div>
     <div class="modal-f"><button type="button" class="btn btn-ghost" id="cancelar">Cancelar</button><button class="btn btn-dark" id="alta-btn">Dar de alta y consultar el SISE</button></div>
   </form></div>`;
   const cerrar = () => (root.innerHTML = "");
   $("#cerrar").onclick = cerrar; $("#cancelar").onclick = cerrar;
+  $("[data-modo=folio]")?.addEventListener("click", () => abrirAltaFolio());
+  if (pre.organoQ) $("#org-q").value = pre.organoQ.replace(/,.*$/, "");
   let organos = [];
   try { organos = await cargarOrganos(); } catch (err) { $("#alta-msg").innerHTML = `<div class="msg err">${esc(err.message)}</div>`; }
   const pintar = () => {
@@ -336,13 +470,18 @@ $("#btn-alta").addEventListener("click", async () => {
       p_numero: String(f.get("numero")).trim(), p_nombre: String(f.get("nombre")).trim(), p_quejoso: String(f.get("quejoso") || "").trim() || null,
     });
     if (error) { btn.disabled = false; btn.textContent = "Dar de alta y consultar el SISE"; $("#alta-msg").innerHTML = `<div class="msg err">${esc(error.message)}</div>`; return; }
+    if (pre.folioId) {
+      const { error: e2 } = await sb.rpc("folio_ligar_expediente", { p_folio: pre.folioId, p_expediente: expId });
+      if (e2) toast(e2.message);
+      await cargarFolios();
+    }
     cerrar();
     await cargarExpedientes();
     ir("exp/" + expId);
     const e = estado.expedientes.find((x) => x.id === expId);
     if (e) revisarAhora(e);
   });
-});
+}
 
 // ---------- arranque ----------
 logos();
