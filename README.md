@@ -180,3 +180,15 @@ Además del usuario, que recibe todo, cada expediente admite **hasta cinco corre
 - **Resumen:** la misma espera de hasta una hora que el correo del usuario. No hay correo de complemento para estos destinatarios.
 - **Constancia:** tabla `avisos_externos` (correo, actuación, estado, id del proveedor). Cada cambio de la lista queda en la bitácora.
 - Base: `20261220170000_correos_por_expediente.sql` (`expediente_correos`, `expediente_correos_guardar`, `robot_avisos_externos_pendientes`). Pruebas: `supabase/tests/correos.sql`.
+
+## Informe del turno por correo (20-dic-2026)
+
+Al terminar cada turno, cada administrador del despacho recibe un correo con el resultado del robot.
+
+- **Éxito** (revisó todo): asunto «revisión de la mañana completa · N expedientes y M folios» y la lista con viñetas de los expedientes y de los folios. Al lado de cada uno va la nota que corresponda: actuaciones nuevas, «el SISE no lo localiza», folio turnado o sin turno.
+- **Fallo** (quedó algo sin revisar): asunto «revisión incompleta · N sin revisar» o «el robot no corrió», y la lista con viñetas solo de lo que faltó, con el motivo (el error que devolvió el SISE o el portal, o «no se consultó»).
+- Sale a las **11:30** y a las **20:30** (UTC-6), media hora después de la última tanda, cuando ya pasaron sus dos rescates. A los 40 y a los 50 minutos se confirma que el proveedor de correo lo aceptó; si no, se reintenta. Tres intentos como máximo.
+- El correo lo manda la **base de datos** (pg_cron y pg_net, directo a Sender), no la función `barrido-sise`. Por eso también llega cuando la función está caída o se quedó sin tiempo de procesador.
+- Cuenta como revisado el expediente con una revisión iniciada dentro del turno y con respuesta del SISE; una revisión con error no cuenta. El folio, si se consultó en el turno y el portal respondió. Lo dado de alta con el turno ya iniciado no se espera en ese turno.
+- Llaves en Vault: `sender_api_token` y `correo_remitente`. Constancia de cada envío en `informes_turno` (turno, destinatario, resultado, intentos, confirmación).
+- Base: `20261220190000_informe_turno.sql` (`informe_turno`, `informe_turno_correo`, `informe_turno_enviar`) y `20261220190100_informe_turno_horario.sql`. Pruebas: `supabase/tests/informe.sql`.
