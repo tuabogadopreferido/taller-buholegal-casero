@@ -22,6 +22,7 @@
 //   GET    /novedades              ?desde=ISO-8601 (últimas 24 horas por omisión)
 //   POST   /expedientes/lote       {expedientes: [{…alta…}, …]}   alta masiva, hasta 100
 //   PATCH  /expedientes/{ref}      {nombre?, monitoreo?: true|false}   renombra, pausa o reanuda
+//   GET    /expedientes/{ref}/correos · PUT /expedientes/{ref}/correos {correos: […]}   hasta cinco correos que reciben los avisos de ese expediente
 //   POST   /folios/lote            {folios: [{folio, nombre, quejoso?}, …]}   hasta 100
 //   PATCH  /folios/{ref}           {nombre}
 //   GET    /bitacora               ?limite=N   qué hizo cada llave
@@ -93,6 +94,8 @@ const AYUDA = {
     "GET /novedades?desde=ISO-8601": "Actuaciones detectadas desde esa fecha (últimas 24 horas por omisión).",
     "POST /expedientes/lote": `Alta masiva. Cuerpo: {expedientes: [{organo_id u organo, tipo, numero, nombre, quejoso?}, …]}, hasta ${MAX_LOTE}. Cada uno se da de alta por separado: el que falla no detiene a los demás.`,
     "PATCH /expedientes/{ref}": "Cuerpo: {nombre?, monitoreo?: true|false}. Renombra, pausa (false) o reanuda (true) sin dar de baja.",
+    "GET /expedientes/{ref}/correos": "Correos que reciben los avisos de ese expediente, además del usuario.",
+    "PUT /expedientes/{ref}/correos": "Cuerpo: {correos: [hasta cinco]}. Reemplaza la lista; una lista vacía los quita. Los nuevos reciben solo lo que se detecte desde su alta. El alta de expediente también acepta `correos`.",
     "POST /folios/lote": `Alta masiva de folios. Cuerpo: {folios: [{folio, nombre, quejoso?}, …]}, hasta ${MAX_LOTE}.`,
     "PATCH /folios/{ref}": "Cuerpo: {nombre}. Renombra.",
     "GET /bitacora?limite=N": "Lo que cada llave ha hecho por la API, de lo más reciente a lo más antiguo.",
@@ -137,7 +140,7 @@ Deno.serve(async (req) => {
     if (quien.bloqueado) throw new Falla(429, "Demasiados intentos con llaves inválidas. Espera 15 minutos.");
     if (!quien.ok) throw new Falla(401, "Llave inválida");
     const u = quien.usuario_id as string, d = quien.despacho_id as string;
-    const cuerpo = metodo === "POST" || metodo === "PATCH" ? await req.json().catch(() => ({})) : {};
+    const cuerpo = metodo === "POST" || metodo === "PATCH" || metodo === "PUT" ? await req.json().catch(() => ({})) : {};
     const llaveNombre = quien.llave as string;
     const anotar = (accion: string, entidad: string, id: unknown, datos: Record<string, unknown> = {}) =>
       rpc("api_anotar", { p_despacho: d, p_usuario: u, p_llave: llaveNombre, p_accion: accion, p_entidad: entidad, p_entidad_id: id ? String(id) : null, p_datos: datos });
@@ -152,12 +155,20 @@ Deno.serve(async (req) => {
       if (organo === null) throw new Falla(400, "Falta organo_id (búscalo con GET /organos?q=…) u organo (su nombre)");
       return organo;
     };
+    const correosDe = (v: unknown): string[] => {
+      if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) throw new Falla(400, "correos debe ser una lista de direcciones (hasta cinco)");
+      return v as string[];
+    };
     const altaExpediente = async (c: Record<string, unknown>) => {
       const r = await rpc("api_alta_expediente", {
         p_usuario: u, p_despacho: d, p_organo: await organoDe(c), p_tipo: c.tipo ?? null, p_numero: String(c.numero ?? ""),
         p_nombre: c.nombre ?? null, p_quejoso: c.quejoso ?? null,
       });
       await anotar(r.reactivado ? "expediente.reactiva" : "expediente.alta", "expedientes", r.id, { numero: r.numero, organo_id: r.organo_id });
+      if (c.correos !== undefined) {
+        const conCorreos = await rpc("api_correos_expediente", { p_usuario: u, p_despacho: d, p_ref: r.id, p_correos: correosDe(c.correos) });
+        return { ...conCorreos, reactivado: r.reactivado };
+      }
       return r;
     };
     const altaFolio = async (c: Record<string, unknown>) => {
@@ -240,6 +251,15 @@ Deno.serve(async (req) => {
         return json({ revisados: unicos.length, resultados: salida });
       }
       if (metodo === "POST" && !resto.length) return json(await altaExpediente(cuerpo), 201);
+      if (resto.length > 1 && resto[resto.length - 1] === "correos") {
+        const ref = refDe(resto.slice(0, -1));
+        if (metodo === "GET") return json({ correos: (await rpc("api_correos_expediente", { p_usuario: u, p_despacho: d, p_ref: ref, ...acotar, p_correos: null })).correos });
+        if (metodo === "PUT") {
+          const r = await rpc("api_correos_expediente", { p_usuario: u, p_despacho: d, p_ref: ref, ...acotar, p_correos: correosDe(cuerpo.correos) });
+          await anotar("expediente.correos", "expedientes", r.id, { numero: r.numero, cuantos: r.correos.length });
+          return json(r);
+        }
+      }
       if (resto.length && resto[0] !== "revisar" && resto[0] !== "lote") {
         const ref = refDe(resto);
         if (metodo === "GET") {

@@ -169,3 +169,14 @@ Migraciones `20261220150000_resumen_garantizado.sql` y `20261220150100_avisos_ho
 Cada operación de escritura queda en `bitacora` con la llave que la hizo (`api_anotar`). Migración `20261220150200_api_agentes.sql`.
 
 El conector MCP y el aviso de novedades a otros agentes viven fuera de este repositorio, en la infraestructura privada del despacho; ambos usan solo esta API.
+
+## Correos por expediente (20-dic-2026)
+
+Además del usuario, que recibe todo, cada expediente admite **hasta cinco correos** que reciben los avisos de ese expediente (un cliente, un corresponsal, un colega).
+
+- **Dónde se capturan:** en la app, en la ficha del expediente («Correos de este expediente», uno por renglón); por la API con `PUT /expedientes/{ref}/correos {correos: […]}` o con `correos` en el alta. La lista se reemplaza completa; vacía, los quita.
+- **Qué reciben:** un correo por corrida con lo nuevo de sus expedientes; quien está en varios recibe uno solo. Solo lo detectado después de su alta, nunca la carga inicial.
+- **Qué no ven:** el nombre interno del expediente ni la liga a la app. El correo dice qué despacho lo registró y cómo dejar de recibirlo.
+- **Resumen:** la misma espera de hasta una hora que el correo del usuario. No hay correo de complemento para estos destinatarios.
+- **Constancia:** tabla `avisos_externos` (correo, actuación, estado, id del proveedor). Cada cambio de la lista queda en la bitácora.
+- Base: `20261220170000_correos_por_expediente.sql` (`expediente_correos`, `expediente_correos_guardar`, `robot_avisos_externos_pendientes`). Pruebas: `supabase/tests/correos.sql`.

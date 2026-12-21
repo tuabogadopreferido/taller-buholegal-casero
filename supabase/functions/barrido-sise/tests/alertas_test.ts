@@ -114,3 +114,15 @@ Deno.test("correo de complemento: dice que son resúmenes de actuaciones ya avis
   assertEquals(c.asunto, "Lawgic Amparo: resumen pendiente de 1 actuación (20-dic 19:00)");
   assert(c.html.includes("Resumen pendiente de 1 actuación que ya se te avisó") && c.html.includes("El juzgado admitió la demanda."));
 });
+
+Deno.test("correo a un destinatario del expediente: sin nombre interno ni liga a la app, y dice quién lo manda", () => {
+  const a = { ...act(1), nombre_interno: "", sintesis: "z".repeat(300), resumen: "El juzgado admitió la demanda." };
+  const c = armarCorreo({ ...base, actuaciones: [a] }, AHORA, "", { externo: true, despacho: "Despacho A" });
+  assert(c.html.includes("AI 124/2026") && c.html.includes("El juzgado admitió la demanda."));
+  assert(!c.html.includes("Abrir Lawgic Amparo") && !c.html.includes("Cliente · amparo laboral"));
+  assert(c.html.includes("Recibes este aviso porque Despacho A registró este correo para los avisos de este expediente."));
+  assert(c.texto.includes("Aviso enviado por Despacho A a través de Lawgic Amparo."));
+  // Aunque llegara un nombre interno, a un externo no se le muestra.
+  const conNombre = armarCorreo({ ...base, actuaciones: [{ ...a, nombre_interno: "Estrategia interna" }] }, AHORA, "", { externo: true });
+  assert(!conNombre.html.includes("Estrategia interna") && !conNombre.texto.includes("Estrategia interna"));
+});

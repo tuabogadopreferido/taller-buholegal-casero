@@ -260,7 +260,15 @@ function encabezado(p: Pendientes) {
 }
 
 /** Un solo correo con todo lo nuevo: número de expediente, resumen del robot y texto publicado. */
-export function armarCorreo(p: Pendientes, ahora: Date, appUrl: string, complemento = false): { asunto: string; html: string; texto: string } {
+export interface OpcionesCorreo {
+  complemento?: boolean;   // resúmenes de actuaciones que ya se avisaron sin él
+  externo?: boolean;       // destinatario sin cuenta (correo dado de alta en un expediente)
+  despacho?: string;       // quién le manda el aviso al destinatario externo
+}
+export function armarCorreo(p: Pendientes, ahora: Date, appUrl: string, opciones: OpcionesCorreo | boolean = {}): { asunto: string; html: string; texto: string } {
+  const { complemento = false, externo = false, despacho = "" } = typeof opciones === "boolean" ? { complemento: opciones } : opciones;
+  // Al destinatario externo no se le muestra el nombre interno del expediente ni la liga a la app.
+  const etiqueta = (a: ActuacionNueva) => (externo || !a.nombre_interno ? "" : ` <span style="font-weight:400;color:#5b6676">· ${esc(a.nombre_interno)}</span>`);
   const cuando = horaCorrida(ahora);
   // Complemento: resúmenes de actuaciones que ya se avisaron sin él.
   const pendientes = p.actuaciones.length === 1 ? "Resumen pendiente de 1 actuación" : `Resúmenes pendientes de ${p.actuaciones.length} actuaciones`;
@@ -273,7 +281,7 @@ export function armarCorreo(p: Pendientes, ahora: Date, appUrl: string, compleme
     const resumen = a.resumen?.trim() || (publicado.length < MIN_PARA_RESUMIR ? publicado : "");
     const muestraTexto = publicado && publicado !== resumen;
     return `<div style="border:1px solid #e2e5ea;border-radius:8px;padding:14px 16px;margin:0 0 12px">
-<div style="font:700 16px Arial,sans-serif;color:#0f2a4a">${esc(numero(a))} <span style="font-weight:400;color:#5b6676">· ${esc(a.nombre_interno)}</span></div>
+<div style="font:700 16px Arial,sans-serif;color:#0f2a4a">${esc(numero(a))}${etiqueta(a)}</div>
 <div style="font:13px Arial,sans-serif;color:#5b6676;margin:2px 0 10px">${esc(organo(a))} · acuerdo del ${esc(fechaCorta(a.fecha))}</div>
 ${resumen ? `<div style="font:15px/1.5 Georgia,serif;color:#1b2430"><b style="font:700 12px Arial,sans-serif;color:#0f2a4a;letter-spacing:.04em">RESUMEN</b><br>${esc(resumen)}</div>`
           : `<div style="font:13px Arial,sans-serif;color:#8a5a00">No se pudo generar el resumen; abajo va el texto publicado.</div>`}
@@ -298,13 +306,15 @@ ${muestraTexto ? `<div style="font:12px/1.5 Arial,sans-serif;color:#5b6676;margi
 ${seccion("Folios turnados", p.folios.map(bloqueFolio))}
 ${seccion("Sentencias, resoluciones y suspensiones", destacadas.map(bloque))}
 ${seccion(destacadas.length ? "Otros acuerdos" : "Acuerdos", otras.map(bloque))}
-<p style="font:14px Arial,sans-serif;margin:22px 0 0"><a href="${esc(appUrl)}" style="color:#0f2a4a">Abrir Lawgic Amparo</a></p>
+${externo ? `<p style="font:13px Arial,sans-serif;color:#5b6676;margin:22px 0 0">Recibes este aviso porque ${esc(despacho || "el despacho")} registró este correo para los avisos de ${new Set(p.actuaciones.map((a) => a.expediente_id)).size === 1 ? "este expediente" : "estos expedientes"}. Para dejar de recibirlo, pídeselo al despacho.</p>`
+           : `<p style="font:14px Arial,sans-serif;margin:22px 0 0"><a href="${esc(appUrl)}" style="color:#0f2a4a">Abrir Lawgic Amparo</a></p>`}
 <p style="font:11px/1.5 Arial,sans-serif;color:#8a93a0;margin:18px 0 0;border-top:1px solid #eef0f3;padding-top:10px">El resumen lo redacta un modelo de lenguaje a partir del texto publicado en el SISE y puede contener errores. El texto publicado va debajo de cada resumen; la fuente oficial es el expediente.</p>
 </div></body></html>`;
 
-  const linea = (a: ActuacionNueva) => `${numero(a)} · ${a.nombre_interno}\n${organo(a)} · acuerdo del ${fechaCorta(a.fecha)}\n${a.resumen?.trim() || corto(textoPublicado(a), 600)}`;
+  const linea = (a: ActuacionNueva) => `${numero(a)}${externo || !a.nombre_interno ? "" : " · " + a.nombre_interno}\n${organo(a)} · acuerdo del ${fechaCorta(a.fecha)}\n${a.resumen?.trim() || corto(textoPublicado(a), 600)}`;
   const texto = [`Lawgic Amparo · revisión del ${cuando}`, cuenta, "",
-    ...p.folios.map((f) => renglonFolio(f).replace(/^• /, "")), ...[...destacadas, ...otras].map(linea), "", appUrl].join("\n\n").replace(/\n{3,}/g, "\n\n");
+    ...p.folios.map((f) => renglonFolio(f).replace(/^• /, "")), ...[...destacadas, ...otras].map(linea), "",
+    externo ? `Aviso enviado por ${despacho || "el despacho"} a través de Lawgic Amparo.` : appUrl].join("\n\n").replace(/\n{3,}/g, "\n\n");
   return { asunto: `Lawgic Amparo: ${complemento ? pendientes.toLowerCase() : cuenta} (${cuando})`, html, texto };
 }
 
@@ -315,7 +325,7 @@ export async function enviarCorreo(para: { email: string; nombre: string }, c: {
     const r = await fetch("https://api.sender.net/v2/message/send", {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ from: { email: de, name: "Lawgic Amparo" }, to: { email: para.email, name: para.nombre }, subject: c.asunto, html: c.html, text: c.texto }),
+      body: JSON.stringify({ from: { email: de, name: "Lawgic Amparo" }, to: { email: para.email, ...(para.nombre ? { name: para.nombre } : {}) }, subject: c.asunto, html: c.html, text: c.texto }),
       signal: AbortSignal.timeout(30_000),
     });
     const j = await r.json().catch(() => ({}));
@@ -381,6 +391,32 @@ export async function enviarAlertas(admin: Cliente): Promise<number> {
     if (entregado) avisados++;
   }
   return avisados;
+}
+
+/** Correos dados de alta en cada expediente: un correo por destinatario con lo nuevo de sus
+ *  expedientes. Misma espera del resumen que el correo del usuario. Devuelve a cuántos se envió. */
+export async function enviarAvisosExternos(admin: Cliente): Promise<number> {
+  const { data, error } = await admin.rpc("robot_avisos_externos_pendientes");
+  if (error) { console.error("avisos externos: no se pudo leer lo pendiente", error); return 0; }
+  let enviados = 0;
+  for (const p of (data ?? []) as { email: string; despacho: string | null; actuaciones: ActuacionNueva[] }[]) {
+    await completarResumenes(admin, p.actuaciones);
+    if (convieneEsperar(p.actuaciones, Date.now())) {
+      console.log(`avisos externos: un correo espera ${sinResumen(p.actuaciones).length} resumen(es); se reintenta en 10 minutos`);
+      continue;
+    }
+    const correo = armarCorreo({ usuario_id: "", nombre: "", email: p.email, whatsapp: null, telegram_chat_id: null, canales: ["correo"], actuaciones: p.actuaciones, folios: [] },
+      new Date(), "", { externo: true, despacho: p.despacho ?? "" });
+    const e = await enviarCorreo({ email: p.email, nombre: "" }, correo);
+    await admin.rpc("robot_registrar_avisos_externos", {
+      p_email: p.email, p_estado: e.ok ? "enviado" : "fallido", p_id_proveedor: e.id ?? null, p_error: e.error ?? null,
+      p_items: p.actuaciones.map((a) => ({ expediente_id: a.expediente_id, actuacion_id: a.actuacion_id })),
+      p_sin_resumen: sinResumen(p.actuaciones).map((a) => a.actuacion_id),
+    });
+    if (e.ok) enviados++;
+    else console.error(`avisos externos: un correo no salió: ${e.error}`);
+  }
+  return enviados;
 }
 
 /** Complementos: resúmenes que no llegaron a tiempo para su correo. Se piden de nuevo y,

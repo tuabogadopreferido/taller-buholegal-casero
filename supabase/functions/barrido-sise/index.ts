@@ -19,7 +19,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { leerAsunto, type Pendiente } from "./revision.ts";
 import { consultarFolio } from "./folio.ts";
-import { enviarAlertas, enviarResumenesPendientes } from "./alertas.ts";
+import { enviarAlertas, enviarAvisosExternos, enviarResumenesPendientes } from "./alertas.ts";
 
 const SB_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ??
@@ -89,6 +89,8 @@ async function avisar(etiqueta: string, complementos: boolean) {
   try {
     const n = await enviarAlertas(admin);
     if (n) console.log(`${etiqueta}: aviso enviado a ${n} usuario(s)`);
+    const x = await enviarAvisosExternos(admin);
+    if (x) console.log(`${etiqueta}: aviso enviado a ${x} correo(s) de expediente`);
     if (complementos) {
       const r = await enviarResumenesPendientes(admin);
       if (r) console.log(`${etiqueta}: ${r} resumen(es) pendiente(s) entregado(s)`);

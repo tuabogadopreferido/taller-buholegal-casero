@@ -348,6 +348,9 @@ async function verExpediente(id) {
   }
   const ds = e.datos_sise || {};
   const ultimo = (v) => (Array.isArray(v) ? v[v.length - 1] : v);
+  // Correos que reciben los avisos de este expediente, además del usuario (hasta cinco).
+  const { data: cs } = await sb.from("expediente_correos").select("email").eq("expediente_id", e.id).order("creado_en");
+  const correos = (cs || []).map((c) => c.email);
   const audCons = ultimo(ds["Fecha señalada para audiencia constitucional(diferimiento)"]) || ds["Fecha señalada para audiencia constitucional"];
   const horaCons = ultimo(ds["Hora señalada para audiencia constitucional (diferimiento)"]) || ds["Hora señalada para audiencia constitucional"];
   const puedeEditar = estado.despacho && estado.despacho.rol !== "consulta";
@@ -381,6 +384,13 @@ async function verExpediente(id) {
           <p>Última revisión: ${fechaHora(e.ultima_revision_en)}</p>
           ${puedeEditar ? `<button class="btn btn-sm" style="background:#fff;color:var(--ink);margin-top:14px" id="pausa">${e.monitoreo_activo ? "Pausar monitoreo" : "Reanudar monitoreo"}</button>` : ""}
         </div>
+        <div class="card side-card"><h3>Correos de este expediente</h3>
+          <p class="t-sub" style="margin:-4px 0 10px">Además de ti, reciben por correo los avisos de este expediente. Hasta cinco, uno por renglón. Los nuevos reciben lo que se detecte a partir de hoy.</p>
+          ${puedeEditar
+            ? `<textarea id="correos" rows="5" style="width:100%;border:1px solid var(--line);border-radius:10px;padding:10px;resize:vertical" placeholder="cliente@ejemplo.com">${esc(correos.join("\n"))}</textarea>
+               <button class="btn btn-sm" style="margin-top:10px" id="guardar-correos">Guardar correos</button>`
+            : (correos.length ? correos.map((c) => `<div class="row"><span>${esc(c)}</span></div>`).join("") : '<div class="t-sub">Ninguno.</div>')}
+        </div>
         <div class="card side-card"><h3>Datos del SISE</h3>
           ${["Mesa", "Materia (amparo indirecto)", "Sub Materia", "Entidad federativa", "Sentido resolución inicial", "OCC"].filter((k) => ds[k]).map((k) =>
             `<div class="row"><span>${esc(k.replace(" (amparo indirecto)", ""))}</span><b>${esc(ultimo(ds[k]))}</b></div>`).join("") || '<div class="t-sub">Aparecen después de la primera revisión.</div>'}
@@ -394,6 +404,13 @@ async function verExpediente(id) {
     const { error } = await sb.from("expedientes").update({ monitoreo_activo: !e.monitoreo_activo }).eq("id", e.id);
     if (error) return toast(error.message);
     await cargarExpedientes(); verExpediente(e.id);
+  });
+  $("#guardar-correos")?.addEventListener("click", async () => {
+    const lista = $("#correos").value.split(/[\n,;]+/).map((c) => c.trim()).filter(Boolean);
+    const { data, error } = await sb.rpc("expediente_correos_guardar", { p_expediente: e.id, p_correos: lista });
+    if (error) return toast(error.message);
+    $("#correos").value = (data || []).join("\n");
+    toast((data || []).length ? `Guardado: ${(data || []).length} ${(data || []).length === 1 ? "correo recibe" : "correos reciben"} los avisos de este expediente` : "Guardado: nadie más recibe los avisos de este expediente");
   });
   if (Number(e.novedades)) { await sb.rpc("marcar_visto", { p_expediente: e.id }); cargarExpedientes(); }
 }
