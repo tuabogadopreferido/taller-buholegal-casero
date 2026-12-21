@@ -176,7 +176,7 @@ Además del usuario, que recibe todo, cada expediente admite **hasta cinco corre
 
 - **Dónde se capturan:** en la app, en la ficha del expediente («Correos de este expediente», uno por renglón); por la API con `PUT /expedientes/{ref}/correos {correos: […]}` o con `correos` en el alta. La lista se reemplaza completa; vacía, los quita.
 - **Qué reciben:** un correo por corrida con lo nuevo de sus expedientes; quien está en varios recibe uno solo. Solo lo detectado después de su alta, nunca la carga inicial.
-- **Qué no ven:** el nombre interno del expediente ni la liga a la app. El correo dice qué despacho lo registró y cómo dejar de recibirlo.
+- **Qué ven:** número, nombre del expediente tal como está en la app, órgano, fecha, resumen y texto publicado. No llevan la liga a la app. El correo dice qué despacho lo registró y cómo dejar de recibirlo. El nombre del expediente lo lee un tercero: conviene nombrarlo pensando en eso (`20261220180000_correo_a_terceros_con_nombre.sql`).
 - **Resumen:** la misma espera de hasta una hora que el correo del usuario. No hay correo de complemento para estos destinatarios.
 - **Constancia:** tabla `avisos_externos` (correo, actuación, estado, id del proveedor). Cada cambio de la lista queda en la bitácora.
 - Base: `20261220170000_correos_por_expediente.sql` (`expediente_correos`, `expediente_correos_guardar`, `robot_avisos_externos_pendientes`). Pruebas: `supabase/tests/correos.sql`.

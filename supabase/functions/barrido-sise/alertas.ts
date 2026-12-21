@@ -262,13 +262,13 @@ function encabezado(p: Pendientes) {
 /** Un solo correo con todo lo nuevo: número de expediente, resumen del robot y texto publicado. */
 export interface OpcionesCorreo {
   complemento?: boolean;   // resúmenes de actuaciones que ya se avisaron sin él
-  externo?: boolean;       // destinatario sin cuenta (correo dado de alta en un expediente)
+  externo?: boolean;       // destinatario sin cuenta (correo dado de alta en un expediente): sin liga a la app
   despacho?: string;       // quién le manda el aviso al destinatario externo
 }
 export function armarCorreo(p: Pendientes, ahora: Date, appUrl: string, opciones: OpcionesCorreo | boolean = {}): { asunto: string; html: string; texto: string } {
   const { complemento = false, externo = false, despacho = "" } = typeof opciones === "boolean" ? { complemento: opciones } : opciones;
-  // Al destinatario externo no se le muestra el nombre interno del expediente ni la liga a la app.
-  const etiqueta = (a: ActuacionNueva) => (externo || !a.nombre_interno ? "" : ` <span style="font-weight:400;color:#5b6676">· ${esc(a.nombre_interno)}</span>`);
+  // El destinatario externo ve el nombre del expediente (decisión del Lic., 20-dic-2026); lo que no lleva es la liga a la app.
+  const etiqueta = (a: ActuacionNueva) => (a.nombre_interno ? ` <span style="font-weight:400;color:#5b6676">· ${esc(a.nombre_interno)}</span>` : "");
   const cuando = horaCorrida(ahora);
   // Complemento: resúmenes de actuaciones que ya se avisaron sin él.
   const pendientes = p.actuaciones.length === 1 ? "Resumen pendiente de 1 actuación" : `Resúmenes pendientes de ${p.actuaciones.length} actuaciones`;
@@ -311,7 +311,7 @@ ${externo ? `<p style="font:13px Arial,sans-serif;color:#5b6676;margin:22px 0 0"
 <p style="font:11px/1.5 Arial,sans-serif;color:#8a93a0;margin:18px 0 0;border-top:1px solid #eef0f3;padding-top:10px">El resumen lo redacta un modelo de lenguaje a partir del texto publicado en el SISE y puede contener errores. El texto publicado va debajo de cada resumen; la fuente oficial es el expediente.</p>
 </div></body></html>`;
 
-  const linea = (a: ActuacionNueva) => `${numero(a)}${externo || !a.nombre_interno ? "" : " · " + a.nombre_interno}\n${organo(a)} · acuerdo del ${fechaCorta(a.fecha)}\n${a.resumen?.trim() || corto(textoPublicado(a), 600)}`;
+  const linea = (a: ActuacionNueva) => `${numero(a)}${a.nombre_interno ? " · " + a.nombre_interno : ""}\n${organo(a)} · acuerdo del ${fechaCorta(a.fecha)}\n${a.resumen?.trim() || corto(textoPublicado(a), 600)}`;
   const texto = [`Lawgic Amparo · revisión del ${cuando}`, cuenta, "",
     ...p.folios.map((f) => renglonFolio(f).replace(/^• /, "")), ...[...destacadas, ...otras].map(linea), "",
     externo ? `Aviso enviado por ${despacho || "el despacho"} a través de Lawgic Amparo.` : appUrl].join("\n\n").replace(/\n{3,}/g, "\n\n");

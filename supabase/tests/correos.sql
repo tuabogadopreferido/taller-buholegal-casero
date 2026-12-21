@@ -48,7 +48,7 @@ UPDATE actuaciones SET detectado_en = now() - interval '1 hour' WHERE huella IN 
 -- El cliente está en los dos expedientes: un solo correo con las dos. El colega, solo el suyo.
 SELECT count(*) = 2 AS un_renglon_por_correo FROM robot_avisos_externos_pendientes();
 SELECT jsonb_array_length(actuaciones) = 2 AND despacho = 'Despacho A' AND actuaciones->0->>'numero' = '77/2026' AND actuaciones->1->>'numero' = '88/2026'
-   AND actuaciones->0->>'nombre_interno' = '' AND NOT (actuaciones::text LIKE '%Estrategia interna%') AS cliente_recibe_sus_dos_sin_nombre_interno
+   AND actuaciones->0->>'nombre_interno' = 'Estrategia interna X' AND actuaciones->1->>'nombre_interno' = 'Otro asunto' AS cliente_recibe_sus_dos_con_el_nombre_del_expediente
   FROM robot_avisos_externos_pendientes() WHERE email = 'cliente@prueba.test';
 SELECT jsonb_array_length(actuaciones) = 1 AND actuaciones->0->>'numero' = '77/2026' AND (actuaciones->0->>'destacada')::boolean AS colega_recibe_solo_el_suyo
   FROM robot_avisos_externos_pendientes() WHERE email = 'colega@prueba.test';
