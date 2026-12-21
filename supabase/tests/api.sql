@@ -103,6 +103,39 @@ SELECT jsonb_array_length(n) = 1 AND (n->0->>'destacada')::boolean AND n->0->>'n
 SELECT (s->>'expedientes_activos')::int = 2 AND (s->>'folios_en_espera')::int = 1 AND s->'horario'->'manana'->>0 = '10:00'
    AND (SELECT sum(value::int) FROM jsonb_each_text(s->'por_tanda')) = 2 AS estado FROM api_estado(:'da') s;
 
+-- Pausar, reanudar y renombrar sin dar de baja.
+SELECT r->>'estado' = 'en_pausa' AND r->>'nombre' = 'Reactivado' AS pausa FROM api_editar_expediente(:'ana', :'da', '77/2026', 386, NULL, NULL, false) r;
+SELECT count(*) = 1 AS en_pausa_sale_de_la_cola FROM robot_asuntos_pendientes(now() + interval '1 minute');
+SELECT r->>'estado' = 'activo' AND r->>'nombre' = 'Nombre nuevo' AS reanuda_y_renombra FROM api_editar_expediente(:'ana', :'da', '77/2026', 386, NULL, '  Nombre nuevo ', true) r;
+DO $$ BEGIN
+  PERFORM api_editar_expediente('00000000-0000-0000-0000-00000000000a', (SELECT despacho_id FROM membresias WHERE usuario_id = '00000000-0000-0000-0000-00000000000a'), '77/2026', 386);
+  RAISE EXCEPTION 'debió pedir algo que cambiar';
+EXCEPTION WHEN invalid_parameter_value THEN NULL; END $$;
+SELECT api_editar_folio(:'ana', :'da', '10000004/2026', 'Folio renombrado')->>'nombre' = 'Folio renombrado' AS renombra_folio;
+
+-- Una llave por agente: se crean con nombre, se listan sin su valor y se revocan.
+SELECT api_llave_crear(:'ana', :'da', ' Bruno ', encode(sha256('llave-de-bruno'::bytea), 'hex')) AS kb \gset
+SELECT api_llave_crear(:'ana', :'da', 'Administración', encode(sha256('llave-admin'::bytea), 'hex'), true) AS ka \gset
+SELECT (r->>'ok')::boolean AND r->>'llave' = 'Bruno' AND NOT (r->>'admin')::boolean AND r->>'llave_id' = (:'kb'::jsonb)->>'id' AS llave_de_agente_entra
+  FROM api_entrar(encode(sha256('llave-de-bruno'::bytea), 'hex'), '10.0.0.9') r;
+SELECT (api_entrar(encode(sha256('llave-admin'::bytea), 'hex'), '10.0.0.9')->>'admin')::boolean AS llave_admin_lo_dice;
+DO $$ BEGIN
+  PERFORM api_llave_crear('00000000-0000-0000-0000-00000000000a', (SELECT despacho_id FROM membresias WHERE usuario_id = '00000000-0000-0000-0000-00000000000a'), 'bruno', repeat('a', 64));
+  RAISE EXCEPTION 'debió rechazar el nombre repetido';
+EXCEPTION WHEN unique_violation THEN NULL; END $$;
+SELECT jsonb_array_length(l) = 3 AND NOT (l::text LIKE '%huella%') AND jsonb_array_length(api_llaves_lista(:'db')) = 0 AS lista_llaves_sin_valor FROM api_llaves_lista(:'da') l;
+DO $$ BEGIN
+  PERFORM api_llave_revocar((SELECT despacho_id FROM membresias WHERE usuario_id = '00000000-0000-0000-0000-00000000000a'), 'Administración', (SELECT id FROM api_llaves WHERE nombre = 'Administración'));
+  RAISE EXCEPTION 'una llave no debe revocarse a sí misma';
+EXCEPTION WHEN insufficient_privilege THEN NULL; END $$;
+SELECT api_llave_revocar(:'da', 'bruno', ((:'ka'::jsonb)->>'id')::uuid)->>'nombre' = 'Bruno' AS revoca_por_nombre;
+SELECT NOT (api_entrar(encode(sha256('llave-de-bruno'::bytea), 'hex'), '10.0.0.9')->>'ok')::boolean AS llave_revocada_ya_no_entra;
+
+-- Bitácora por llave.
+SELECT api_anotar(:'da', :'ana', 'Bruno', 'expediente.alta', 'expedientes', 'x', '{"numero":"77/2026"}') IS NULL AS anota;
+SELECT jsonb_array_length(b) = 1 AND b->0->>'llave' = 'Bruno' AND b->0->>'accion' = 'api.expediente.alta' AND b->0->'datos'->>'numero' = '77/2026'
+   AND jsonb_array_length(api_bitacora(:'db')) = 0 AS bitacora_por_llave FROM api_bitacora(:'da') b;
+
 -- Nada de esto es para los usuarios de la app.
 SELECT NOT has_table_privilege('authenticated', 'api_llaves', 'SELECT') AND NOT has_table_privilege('anon', 'api_llaves', 'SELECT')
    AND NOT has_function_privilege('authenticated', 'api_entrar(text, text)', 'EXECUTE')

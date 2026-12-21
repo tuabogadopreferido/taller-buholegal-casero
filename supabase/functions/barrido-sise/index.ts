@@ -19,7 +19,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { leerAsunto, type Pendiente } from "./revision.ts";
 import { consultarFolio } from "./folio.ts";
-import { enviarAlertas } from "./alertas.ts";
+import { enviarAlertas, enviarResumenesPendientes } from "./alertas.ts";
 
 const SB_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ??
@@ -84,6 +84,18 @@ async function enParalelo<T, R>(items: T[], n: number, fn: (x: T) => Promise<R>)
   return salida;
 }
 
+/** Manda lo pendiente de avisar. Con `complementos`, también los resúmenes que quedaron debiendo. */
+async function avisar(etiqueta: string, complementos: boolean) {
+  try {
+    const n = await enviarAlertas(admin);
+    if (n) console.log(`${etiqueta}: aviso enviado a ${n} usuario(s)`);
+    if (complementos) {
+      const r = await enviarResumenesPendientes(admin);
+      if (r) console.log(`${etiqueta}: ${r} resumen(es) pendiente(s) entregado(s)`);
+    }
+  } catch (e) { console.error("no se pudieron enviar las alertas", e); }
+}
+
 async function barridoCompleto(corrida: string, token: string, tanda: number | null) {
   const inicio = Date.now();
   let revisados = 0;
@@ -112,10 +124,7 @@ async function barridoCompleto(corrida: string, token: string, tanda: number | n
     if (!data?.length) {
       console.log(`barrido ${corrida} tanda ${tanda ?? "todas"} terminado: ${revisados} asuntos en esta llamada`);
       // Corrida completa: se avisa lo nuevo. Un fallo al avisar no afecta lo ya guardado.
-      try {
-        const n = await enviarAlertas(admin);
-        if (n) console.log(`barrido ${corrida}: aviso enviado a ${n} usuario(s)`);
-      } catch (e) { console.error("no se pudieron enviar las alertas", e); }
+      await avisar(`barrido ${corrida}`, true);
       return;
     }
     const r = await enParalelo(data as Pendiente[], CONCURRENCIA, revisarAsunto);
@@ -149,6 +158,12 @@ Deno.serve(async (req) => {
   if (token) {
     const { data: esperado } = await admin.rpc("robot_token");
     if (!esperado || token !== esperado) return json({ error: "Token inválido" }, 401);
+    // 1·. Reintento de avisos (pg_cron, cada 10 minutos si hay algo sin entregar). No toca el SISE.
+    if (body.modo === "avisos") {
+      // @ts-ignore EdgeRuntime existe en Supabase
+      EdgeRuntime.waitUntil(avisar("avisos", false));
+      return json({ ok: true, modo: "avisos" }, 202);
+    }
     // 1a. Consulta manual pedida por la API de agentes: asuntos o folios concretos, en el
     //     momento, y con respuesta. No más de una llamada del robot (por el tiempo de procesador).
     if (body.modo === "manual") {

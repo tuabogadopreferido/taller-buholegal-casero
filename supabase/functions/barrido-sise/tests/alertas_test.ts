@@ -93,3 +93,24 @@ Deno.test("resumen en cascada: si falla un modelo sigue el siguiente, y dice cu�
   assertEquals(llamados, ["a", "b", "c"]);
   assertEquals(await resumirEnCascada("texto", ["a", "b", "c"], pedir(["a", "b", "c"])), null);
 });
+
+import { convieneEsperar, sinResumen } from "../alertas.ts";
+
+Deno.test("el correo espera su resumen hasta una hora, y después sale sin él", () => {
+  const larga = "x".repeat(300), t0 = Date.parse("2026-12-21T01:00:00Z");
+  const hace = (min: number) => new Date(t0 - min * 60_000).toISOString();
+  const falta = { ...act(1), sintesis: larga, resumen: null, detectado_en: hace(5) };
+  const lista = { ...act(2), sintesis: larga, resumen: "Listo.", detectado_en: hace(5) };
+  const corta = { ...act(3), titulo: "AUDIENCIA CELEBRADA.", sintesis: null, resumen: null, detectado_en: hace(5) };
+  assertEquals(sinResumen([falta, lista, corta]).map((a) => a.actuacion_id), ["a1"]);   // el texto corto no cuenta
+  assertEquals(convieneEsperar([falta, lista, corta], t0), true);
+  assertEquals(convieneEsperar([lista, corta], t0), false);                              // nada que esperar
+  assertEquals(convieneEsperar([{ ...falta, detectado_en: hace(61) }], t0), false);      // pasó la hora: sale sin resumen
+  assertEquals(convieneEsperar([{ ...falta, detectado_en: hace(61) }, { ...falta, actuacion_id: "a9", detectado_en: hace(20) }], t0), true);
+});
+
+Deno.test("correo de complemento: dice que son resúmenes de actuaciones ya avisadas", () => {
+  const c = armarCorreo({ ...base, actuaciones: [{ ...act(1), sintesis: "y".repeat(300), resumen: "El juzgado admitió la demanda." }] }, AHORA, "https://app.test", true);
+  assertEquals(c.asunto, "Lawgic Amparo: resumen pendiente de 1 actuación (20-dic 19:00)");
+  assert(c.html.includes("Resumen pendiente de 1 actuación que ya se te avisó") && c.html.includes("El juzgado admitió la demanda."));
+});

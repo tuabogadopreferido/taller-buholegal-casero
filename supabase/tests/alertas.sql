@@ -77,8 +77,19 @@ SELECT jsonb_array_length(actuaciones) = 2 AND jsonb_array_length(folios) = 1 AN
   FROM robot_alertas_pendientes();
 SELECT robot_guardar_resumenes(jsonb_build_array(jsonb_build_object('actuacion_id', (:'acts'::uuid[])[1], 'resumen', 'El juzgado concedió el amparo.')), 'modelo-de-prueba') = 1 AS guarda_resumen;
 SELECT count(*) = 1 AS resumen_viaja_en_el_aviso FROM robot_alertas_pendientes(), jsonb_array_elements(actuaciones) x WHERE x->>'resumen' = 'El juzgado concedió el amparo.';
-SELECT robot_registrar_alertas(:'ana', 'correo', 'enviado', :'acts', ARRAY[:'folio_a']::uuid[], 'sender:1') = 3 AS registra_correo;
+-- El correo sale con una actuación sin resumen: queda marcada y entra a la lista de complementos.
+SELECT robot_registrar_alertas(:'ana', 'correo', 'enviado', :'acts', ARRAY[:'folio_a']::uuid[], 'sender:1', NULL, ARRAY[(:'acts'::uuid[])[2]]) = 3 AS registra_correo;
 SELECT count(*) = 0 AS nada_pendiente_tras_el_correo FROM robot_alertas_pendientes();
+SELECT count(*) = 1 AND bool_and(actuacion_id = (:'acts'::uuid[])[2]) AS marca_la_que_fue_sin_resumen FROM notificaciones WHERE sin_resumen;
+SELECT count(*) = 1 AND bool_and(usuario_id = :'ana' AND email = 'a@prueba.test' AND jsonb_array_length(actuaciones) = 1
+       AND (actuaciones->0->>'actuacion_id')::uuid = (:'acts'::uuid[])[2] AND actuaciones->0 ? 'sintesis' AND actuaciones->0->>'numero' = '124/2026') AS complemento_pendiente
+  FROM robot_resumenes_pendientes();
+-- Llega el resumen y se entrega el complemento: sale de la lista.
+SELECT robot_resumen_entregado(:'ana', ARRAY[(:'acts'::uuid[])[2]]) = 1 AS complemento_entregado;
+SELECT count(*) = 0 AS sin_complementos_pendientes FROM robot_resumenes_pendientes();
+-- Un complemento viejo (más de 48 horas) ya no se persigue.
+UPDATE notificaciones SET sin_resumen = true, enviada_en = now() - interval '49 hours' WHERE actuacion_id = (:'acts'::uuid[])[2] AND canal = 'correo';
+SELECT count(*) = 0 AS complemento_caduca_a_las_48_horas FROM robot_resumenes_pendientes();
 
 -- Quien solo pide sentencias y suspensiones no recibe los acuerdos de trámite.
 DELETE FROM notificaciones;
@@ -93,5 +104,5 @@ SELECT count(*) = 0 AS nada_anterior_a_la_preferencia FROM robot_alertas_pendien
 
 -- Las funciones del robot no son para los usuarios.
 SELECT NOT has_function_privilege('authenticated', 'robot_alertas_pendientes()', 'EXECUTE')
-   AND NOT has_function_privilege('anon', 'robot_registrar_alertas(uuid, canal_alerta, estado_envio, uuid[], uuid[], text, text)', 'EXECUTE') AS robot_reservado;
+   AND NOT has_function_privilege('anon', 'robot_registrar_alertas(uuid, canal_alerta, estado_envio, uuid[], uuid[], text, text, uuid[])', 'EXECUTE') AS robot_reservado;
 ROLLBACK;

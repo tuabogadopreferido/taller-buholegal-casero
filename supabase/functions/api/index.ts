@@ -20,6 +20,12 @@
 //   DELETE /folios/{ref}           baja (se archiva)
 //   POST   /folios/revisar         {folios: [ref, …]}   consulta el portal del PJF en ese momento
 //   GET    /novedades              ?desde=ISO-8601 (últimas 24 horas por omisión)
+//   POST   /expedientes/lote       {expedientes: [{…alta…}, …]}   alta masiva, hasta 100
+//   PATCH  /expedientes/{ref}      {nombre?, monitoreo?: true|false}   renombra, pausa o reanuda
+//   POST   /folios/lote            {folios: [{folio, nombre, quejoso?}, …]}   hasta 100
+//   PATCH  /folios/{ref}           {nombre}
+//   GET    /bitacora               ?limite=N   qué hizo cada llave
+//   GET    /llaves · POST /llaves {nombre, admin?} · DELETE /llaves/{id o nombre}   solo llaves de administración
 // {ref} de expediente: su id o su número («1418/2026»). {ref} de folio: su id o el folio.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -31,6 +37,7 @@ const admin = createClient(SB_URL, SERVICE_KEY, { auth: { persistSession: false,
 
 const MAX_REVISAR = 20;   // expedientes por llamada: el mismo tope que una llamada del robot
 const MAX_FOLIOS = 6;     // el portal del PJF corta la conexión ante consultas seguidas
+const MAX_LOTE = 100;     // altas por llamada
 
 const json = (b: unknown, status = 200) =>
   new Response(JSON.stringify(b, null, 1), { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
@@ -84,6 +91,14 @@ const AYUDA = {
     "DELETE /folios/{ref}": "Baja: se archiva.",
     "POST /folios/revisar": `Consulta el portal del PJF en ese momento. Cuerpo: {folios: [ref, …]}, hasta ${MAX_FOLIOS} por llamada.`,
     "GET /novedades?desde=ISO-8601": "Actuaciones detectadas desde esa fecha (últimas 24 horas por omisión).",
+    "POST /expedientes/lote": `Alta masiva. Cuerpo: {expedientes: [{organo_id u organo, tipo, numero, nombre, quejoso?}, …]}, hasta ${MAX_LOTE}. Cada uno se da de alta por separado: el que falla no detiene a los demás.`,
+    "PATCH /expedientes/{ref}": "Cuerpo: {nombre?, monitoreo?: true|false}. Renombra, pausa (false) o reanuda (true) sin dar de baja.",
+    "POST /folios/lote": `Alta masiva de folios. Cuerpo: {folios: [{folio, nombre, quejoso?}, …]}, hasta ${MAX_LOTE}.`,
+    "PATCH /folios/{ref}": "Cuerpo: {nombre}. Renombra.",
+    "GET /bitacora?limite=N": "Lo que cada llave ha hecho por la API, de lo más reciente a lo más antiguo.",
+    "GET /llaves": "Solo llaves de administración. Lista las llaves (sin su valor).",
+    "POST /llaves": "Solo llaves de administración. Cuerpo: {nombre, admin?}. Crea una llave para un agente y la muestra una única vez.",
+    "DELETE /llaves/{id o nombre}": "Solo llaves de administración. Revoca una llave.",
   },
 };
 
@@ -122,7 +137,47 @@ Deno.serve(async (req) => {
     if (quien.bloqueado) throw new Falla(429, "Demasiados intentos con llaves inválidas. Espera 15 minutos.");
     if (!quien.ok) throw new Falla(401, "Llave inválida");
     const u = quien.usuario_id as string, d = quien.despacho_id as string;
-    const cuerpo = metodo === "POST" ? await req.json().catch(() => ({})) : {};
+    const cuerpo = metodo === "POST" || metodo === "PATCH" ? await req.json().catch(() => ({})) : {};
+    const llaveNombre = quien.llave as string;
+    const anotar = (accion: string, entidad: string, id: unknown, datos: Record<string, unknown> = {}) =>
+      rpc("api_anotar", { p_despacho: d, p_usuario: u, p_llave: llaveNombre, p_accion: accion, p_entidad: entidad, p_entidad_id: id ? String(id) : null, p_datos: datos });
+    // Órgano de un alta: por organo_id o por nombre (que debe coincidir con uno solo).
+    const organoDe = async (c: Record<string, unknown>): Promise<number> => {
+      let organo = typeof c.organo_id === "number" ? c.organo_id : entero(String(c.organo_id ?? ""));
+      if (organo === null && typeof c.organo === "string") {
+        const hallados = await rpc("api_organos", { p_q: c.organo, p_limite: 6 }) as { id: number }[];
+        if (hallados.length !== 1) throw new Falla(hallados.length ? 409 : 404, hallados.length ? "Ese nombre corresponde a varios órganos; envía organo_id" : "Ningún órgano vigente coincide con ese nombre", hallados);
+        organo = hallados[0].id;
+      }
+      if (organo === null) throw new Falla(400, "Falta organo_id (búscalo con GET /organos?q=…) u organo (su nombre)");
+      return organo;
+    };
+    const altaExpediente = async (c: Record<string, unknown>) => {
+      const r = await rpc("api_alta_expediente", {
+        p_usuario: u, p_despacho: d, p_organo: await organoDe(c), p_tipo: c.tipo ?? null, p_numero: String(c.numero ?? ""),
+        p_nombre: c.nombre ?? null, p_quejoso: c.quejoso ?? null,
+      });
+      await anotar(r.reactivado ? "expediente.reactiva" : "expediente.alta", "expedientes", r.id, { numero: r.numero, organo_id: r.organo_id });
+      return r;
+    };
+    const altaFolio = async (c: Record<string, unknown>) => {
+      const r = await rpc("api_alta_folio", { p_usuario: u, p_despacho: d, p_folio: String(c.folio ?? ""), p_nombre: c.nombre ?? null, p_quejoso: c.quejoso ?? null });
+      await anotar(r.reactivado ? "folio.reactiva" : "folio.alta", "folios", r.id, { folio: r.folio });
+      return r;
+    };
+    // Alta masiva: uno por uno, y el que falla no detiene a los demás.
+    const lote = async (items: unknown, campo: string, alta: (c: Record<string, unknown>) => Promise<unknown>, etiqueta: (c: Record<string, unknown>) => string) => {
+      if (!Array.isArray(items) || !items.length) throw new Falla(400, `Falta ${campo}: una lista de altas`);
+      if (items.length > MAX_LOTE) throw new Falla(400, `Hasta ${MAX_LOTE} por llamada; llegaron ${items.length}`);
+      const resultados = [];
+      for (const c of items) {
+        try { resultados.push({ ref: etiqueta(c ?? {}), ok: true, resultado: await alta(c ?? {}) }); }
+        catch (e) { resultados.push({ ref: etiqueta(c ?? {}), ok: false, error: e instanceof Falla ? e.message : "Error interno", ...(e instanceof Falla && e.detalle ? { detalle: e.detalle } : {}) }); }
+      }
+      const bien = resultados.filter((r) => r.ok).length;
+      return { total: items.length, dados_de_alta: bien, con_error: items.length - bien, resultados };
+    };
+    const soloAdmin = () => { if (!quien.admin) throw new Falla(403, "Esta operación pide una llave de administración"); };
     const q = url.searchParams;
 
     if (!recurso) return json(AYUDA);
@@ -137,10 +192,30 @@ Deno.serve(async (req) => {
       return json(await rpc("api_novedades", { p_despacho: d, p_desde: desde ? new Date(desde).toISOString() : null }));
     }
 
+    if (recurso === "bitacora" && metodo === "GET") return json(await rpc("api_bitacora", { p_despacho: d, p_limite: entero(q.get("limite")) ?? 50 }));
+    if (recurso === "llaves") {
+      soloAdmin();
+      if (metodo === "GET" && !resto.length) return json(await rpc("api_llaves_lista", { p_despacho: d }));
+      if (metodo === "POST" && !resto.length) {
+        const nueva = "la_" + btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(30)))).replace(/\+/g, "-").replace(/\//g, "_");
+        const r = await rpc("api_llave_crear", { p_usuario: u, p_despacho: d, p_nombre: cuerpo.nombre ?? null, p_huella: await huella(nueva), p_admin: cuerpo.admin === true });
+        await anotar("llave.crea", "api_llaves", r.id, { nombre: r.nombre, admin: r.admin });
+        return json({ ...r, llave: nueva, aviso: "Guarda la llave ahora: no se vuelve a mostrar." }, 201);
+      }
+      if (metodo === "DELETE" && resto.length) {
+        const r = await rpc("api_llave_revocar", { p_despacho: d, p_ref: refDe(resto), p_propia: quien.llave_id });
+        await anotar("llave.revoca", "api_llaves", r.id, { nombre: r.nombre });
+        return json(r);
+      }
+    }
+
     if (recurso === "expedientes") {
       const acotar = { p_organo: entero(q.get("organo_id")), p_tipo: q.get("tipo") };
       if (metodo === "GET" && !resto.length) {
         return json(await rpc("api_expedientes", { p_despacho: d, p_estado: q.get("estado") ?? "activos", p_q: q.get("q") }));
+      }
+      if (metodo === "POST" && resto[0] === "lote") {
+        return json(await lote(cuerpo.expedientes, "expedientes", altaExpediente, (c) => `${c.numero ?? "?"} · ${c.nombre ?? ""}`.trim()));
       }
       if (metodo === "POST" && resto[0] === "revisar") {
         const refs = lista(cuerpo.expedientes, "expedientes", MAX_REVISAR);
@@ -161,33 +236,34 @@ Deno.serve(async (req) => {
             expediente: await rpc("api_ficha_expediente", { p_expediente: e.expediente_id, p_actuaciones: Math.max(nuevas, 3) }),
           });
         }
+        await anotar("expedientes.revisa", "expedientes", null, { refs });
         return json({ revisados: unicos.length, resultados: salida });
       }
-      if (metodo === "POST" && !resto.length) {
-        let organo = typeof cuerpo.organo_id === "number" ? cuerpo.organo_id : entero(String(cuerpo.organo_id ?? ""));
-        if (organo === null && typeof cuerpo.organo === "string") {
-          const hallados = await rpc("api_organos", { p_q: cuerpo.organo, p_limite: 6 }) as { id: number }[];
-          if (hallados.length !== 1) throw new Falla(hallados.length ? 409 : 404, hallados.length ? "Ese nombre corresponde a varios órganos; envía organo_id" : "Ningún órgano vigente coincide con ese nombre", hallados);
-          organo = hallados[0].id;
-        }
-        if (organo === null) throw new Falla(400, "Falta organo_id (búscalo con GET /organos?q=…) u organo (su nombre)");
-        return json(await rpc("api_alta_expediente", {
-          p_usuario: u, p_despacho: d, p_organo: organo, p_tipo: cuerpo.tipo ?? null, p_numero: String(cuerpo.numero ?? ""),
-          p_nombre: cuerpo.nombre ?? null, p_quejoso: cuerpo.quejoso ?? null,
-        }), 201);
-      }
-      if (resto.length && resto[0] !== "revisar") {
+      if (metodo === "POST" && !resto.length) return json(await altaExpediente(cuerpo), 201);
+      if (resto.length && resto[0] !== "revisar" && resto[0] !== "lote") {
         const ref = refDe(resto);
         if (metodo === "GET") {
           const id = await rpc("api_un_expediente", { p_despacho: d, p_ref: ref, ...acotar });
           return json(await rpc("api_ficha_expediente", { p_expediente: id, p_actuaciones: entero(q.get("actuaciones")) ?? 20 }));
         }
-        if (metodo === "DELETE") return json(await rpc("api_baja_expediente", { p_usuario: u, p_despacho: d, p_ref: ref, ...acotar }));
+        if (metodo === "DELETE") {
+          const r = await rpc("api_baja_expediente", { p_usuario: u, p_despacho: d, p_ref: ref, ...acotar });
+          await anotar("expediente.baja", "expedientes", r.id, { numero: r.numero });
+          return json(r);
+        }
+        if (metodo === "PATCH") {
+          if (cuerpo.monitoreo !== undefined && typeof cuerpo.monitoreo !== "boolean") throw new Falla(400, "monitoreo debe ser true o false");
+          const r = await rpc("api_editar_expediente", { p_usuario: u, p_despacho: d, p_ref: ref, ...acotar,
+            p_nombre: typeof cuerpo.nombre === "string" ? cuerpo.nombre : null, p_monitoreo: cuerpo.monitoreo ?? null });
+          await anotar("expediente.edita", "expedientes", r.id, { numero: r.numero, ...(typeof cuerpo.nombre === "string" ? { nombre: r.nombre } : {}), ...(cuerpo.monitoreo !== undefined ? { monitoreo: cuerpo.monitoreo } : {}) });
+          return json(r);
+        }
       }
     }
 
     if (recurso === "folios") {
       if (metodo === "GET" && !resto.length) return json(await rpc("api_folios", { p_despacho: d, p_estado: q.get("estado") ?? "activos" }));
+      if (metodo === "POST" && resto[0] === "lote") return json(await lote(cuerpo.folios, "folios", altaFolio, (c) => String(c.folio ?? "?")));
       if (metodo === "POST" && resto[0] === "revisar") {
         const refs = lista(cuerpo.folios, "folios", MAX_FOLIOS);
         const ids: string[] = [];
@@ -198,15 +274,23 @@ Deno.serve(async (req) => {
           salida.push({ ref: refs[i], consulta: (consulta.folios as { folio_id: string }[]).find((x) => x.folio_id === ids[i]) ?? { estado: "sin_respuesta" },
                         folio: await rpc("api_ficha_folio", { p_folio: ids[i] }) });
         }
+        await anotar("folios.revisa", "folios", null, { refs });
         return json({ revisados: ids.length, resultados: salida });
       }
-      if (metodo === "POST" && !resto.length) {
-        return json(await rpc("api_alta_folio", { p_usuario: u, p_despacho: d, p_folio: String(cuerpo.folio ?? ""), p_nombre: cuerpo.nombre ?? null, p_quejoso: cuerpo.quejoso ?? null }), 201);
-      }
-      if (resto.length && resto[0] !== "revisar") {
+      if (metodo === "POST" && !resto.length) return json(await altaFolio(cuerpo), 201);
+      if (resto.length && resto[0] !== "revisar" && resto[0] !== "lote") {
         const ref = refDe(resto);
         if (metodo === "GET") return json(await rpc("api_ficha_folio", { p_folio: await rpc("api_un_folio", { p_despacho: d, p_ref: ref }) }));
-        if (metodo === "DELETE") return json(await rpc("api_baja_folio", { p_usuario: u, p_despacho: d, p_ref: ref }));
+        if (metodo === "DELETE") {
+          const r = await rpc("api_baja_folio", { p_usuario: u, p_despacho: d, p_ref: ref });
+          await anotar("folio.baja", "folios", r.id, { folio: r.folio });
+          return json(r);
+        }
+        if (metodo === "PATCH") {
+          const r = await rpc("api_editar_folio", { p_usuario: u, p_despacho: d, p_ref: ref, p_nombre: typeof cuerpo.nombre === "string" ? cuerpo.nombre : null });
+          await anotar("folio.edita", "folios", r.id, { folio: r.folio, nombre: r.nombre });
+          return json(r);
+        }
       }
     }
     throw new Falla(404, `No existe ${metodo} /${[recurso, ...resto].join("/")}. GET / lista las rutas.`);

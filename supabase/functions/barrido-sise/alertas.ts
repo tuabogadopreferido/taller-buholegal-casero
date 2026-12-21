@@ -22,7 +22,7 @@ type Cliente = any;
 export interface ActuacionNueva {
   actuacion_id: string; expediente_id: string; nombre_interno: string; numero: string;
   tipo_asunto: string; organo: string; fecha: string; titulo: string; destacada: boolean;
-  sintesis?: string | null; resumen?: string | null; por_mensaje?: boolean; por_correo?: boolean;
+  sintesis?: string | null; resumen?: string | null; por_mensaje?: boolean; por_correo?: boolean; detectado_en?: string;
 }
 export interface FolioTurnado {
   folio_id: string; folio: string; nombre_interno: string; organo_nombre: string | null;
@@ -212,6 +212,16 @@ export async function resumir(a: ActuacionNueva): Promise<{ resumen: string; mod
 }
 
 const PRESUPUESTO_RESUMENES_MS = 75_000;   // la función entera tiene 150 s
+// El correo espera su resumen hasta una hora desde que se detectó la actuación; mientras
+// tanto se reintenta cada 10 minutos. Pasada la hora sale con el texto publicado.
+const ESPERA_RESUMEN_MS = 60 * 60_000;
+
+/** Actuaciones que deberían llevar resumen del modelo y no lo tienen. */
+export const sinResumen = (acts: ActuacionNueva[]) => acts.filter((a) => !a.resumen?.trim() && textoPublicado(a).length >= MIN_PARA_RESUMIR);
+/** ¿Conviene esperar? Sí, si a alguna le falta el resumen y todavía está dentro de la hora. */
+export function convieneEsperar(acts: ActuacionNueva[], ahora: number): boolean {
+  return sinResumen(acts).some((a) => a.detectado_en !== undefined && ahora - Date.parse(a.detectado_en) < ESPERA_RESUMEN_MS);
+}
 /** Completa los resúmenes que falten y los guarda en la base. Va de dos en dos, porque los
  *  modelos gratuitos se saturan con facilidad, y da una segunda vuelta a los que fallaron. */
 async function completarResumenes(admin: Cliente, acts: ActuacionNueva[]) {
@@ -250,8 +260,11 @@ function encabezado(p: Pendientes) {
 }
 
 /** Un solo correo con todo lo nuevo: número de expediente, resumen del robot y texto publicado. */
-export function armarCorreo(p: Pendientes, ahora: Date, appUrl: string): { asunto: string; html: string; texto: string } {
-  const cuando = horaCorrida(ahora), cuenta = encabezado(p);
+export function armarCorreo(p: Pendientes, ahora: Date, appUrl: string, complemento = false): { asunto: string; html: string; texto: string } {
+  const cuando = horaCorrida(ahora);
+  // Complemento: resúmenes de actuaciones que ya se avisaron sin él.
+  const pendientes = p.actuaciones.length === 1 ? "Resumen pendiente de 1 actuación" : `Resúmenes pendientes de ${p.actuaciones.length} actuaciones`;
+  const cuenta = complemento ? `${pendientes} que ya se ${p.actuaciones.length === 1 ? "te avisó" : "te avisaron"}` : encabezado(p);
   const organo = (a: ActuacionNueva) => a.organo.replace(/,?\s+con residencia en\s+/i, ", ");
   const numero = (a: ActuacionNueva) => `${SIGLAS[a.tipo_asunto] ? SIGLAS[a.tipo_asunto] + " " : ""}${a.numero}`;
 
@@ -292,7 +305,7 @@ ${seccion(destacadas.length ? "Otros acuerdos" : "Acuerdos", otras.map(bloque))}
   const linea = (a: ActuacionNueva) => `${numero(a)} · ${a.nombre_interno}\n${organo(a)} · acuerdo del ${fechaCorta(a.fecha)}\n${a.resumen?.trim() || corto(textoPublicado(a), 600)}`;
   const texto = [`Lawgic Amparo · revisión del ${cuando}`, cuenta, "",
     ...p.folios.map((f) => renglonFolio(f).replace(/^• /, "")), ...[...destacadas, ...otras].map(linea), "", appUrl].join("\n\n").replace(/\n{3,}/g, "\n\n");
-  return { asunto: `Lawgic Amparo: ${cuenta} (${cuando})`, html, texto };
+  return { asunto: `Lawgic Amparo: ${complemento ? pendientes.toLowerCase() : cuenta} (${cuando})`, html, texto };
 }
 
 export async function enviarCorreo(para: { email: string; nombre: string }, c: { asunto: string; html: string; texto: string }): Promise<Envio> {
@@ -348,16 +361,44 @@ export async function enviarAlertas(admin: Cliente): Promise<number> {
       else if (canales.some((c) => c === "whatsapp" || c === "telegram")) console.error(`alertas: ${mA.length + mF.length} avisos por mensaje de ${p.usuario_id} quedaron pendientes`);
     }
 
-    // 2. Correo: uno solo, con el resumen de cada actuación.
+    // 2. Correo: uno solo, con el resumen de cada actuación. Espera su resumen hasta una hora.
     const cA = p.actuaciones.filter((a) => a.por_correo), cF = p.folios.filter((f) => f.por_correo);
     if (cA.length + cF.length && canales.includes("correo") && p.email) {
       await completarResumenes(admin, cA);
-      const e = await enviarCorreo({ email: p.email, nombre: p.nombre }, armarCorreo({ ...p, actuaciones: cA, folios: cF }, ahora, appUrl));
-      await registrar("correo", e, cA, cF);
-      if (e.ok) entregado = true;
-      else console.error(`alertas: el correo de ${p.usuario_id} no salió: ${e.error}`);
+      if (convieneEsperar(cA, Date.now())) {
+        console.log(`alertas: el correo de ${p.usuario_id} espera ${sinResumen(cA).length} resumen(es); se reintenta en 10 minutos`);
+      } else {
+        const e = await enviarCorreo({ email: p.email, nombre: p.nombre }, armarCorreo({ ...p, actuaciones: cA, folios: cF }, ahora, appUrl));
+        await admin.rpc("robot_registrar_alertas", {
+          p_usuario: p.usuario_id, p_actuaciones: cA.map((a) => a.actuacion_id), p_folios: cF.map((f) => f.folio_id),
+          p_canal: "correo", p_estado: e.ok ? "enviado" : "fallido", p_id_proveedor: e.id ?? null, p_error: e.error ?? null,
+          p_sin_resumen: sinResumen(cA).map((a) => a.actuacion_id),
+        });
+        if (e.ok) entregado = true;
+        else console.error(`alertas: el correo de ${p.usuario_id} no salió: ${e.error}`);
+      }
     }
     if (entregado) avisados++;
   }
   return avisados;
+}
+
+/** Complementos: resúmenes que no llegaron a tiempo para su correo. Se piden de nuevo y,
+ *  si ya hay alguno, se manda un correo con ellos. Devuelve cuántos resúmenes se entregaron. */
+export async function enviarResumenesPendientes(admin: Cliente): Promise<number> {
+  const { data, error } = await admin.rpc("robot_resumenes_pendientes");
+  if (error) { console.error("resumen: no se pudo leer lo pendiente", error); return 0; }
+  const appUrl = Deno.env.get("APP_URL") ?? "https://taller-buholegal-casero.vercel.app";
+  let entregados = 0;
+  for (const p of (data ?? []) as { usuario_id: string; nombre: string; email: string; actuaciones: ActuacionNueva[] }[]) {
+    await completarResumenes(admin, p.actuaciones);
+    const listos = p.actuaciones.filter((a) => a.resumen?.trim());
+    if (!listos.length || !p.email) continue;
+    const correo = armarCorreo({ usuario_id: p.usuario_id, nombre: p.nombre, email: p.email, whatsapp: null, telegram_chat_id: null, canales: ["correo"], actuaciones: listos, folios: [] }, new Date(), appUrl, true);
+    const e = await enviarCorreo({ email: p.email, nombre: p.nombre }, correo);
+    if (!e.ok) { console.error(`resumen: el complemento de ${p.usuario_id} no salió: ${e.error}`); continue; }
+    await admin.rpc("robot_resumen_entregado", { p_usuario: p.usuario_id, p_actuaciones: listos.map((a) => a.actuacion_id) });
+    entregados += listos.length;
+  }
+  return entregados;
 }

@@ -144,3 +144,27 @@ Edge Function `api`: `https://<proyecto>.supabase.co/functions/v1/api`. Permite 
 | `GET /novedades?desde=` | Actuaciones detectadas desde una fecha (24 horas por omisión) |
 
 Base: `20261220140000_api.sql` (funciones `api_*`, solo para el rol de servicio). Pruebas: `supabase/tests/api.sql`.
+
+## El resumen llega aunque los modelos fallen (20-dic-2026)
+
+Los modelos gratuitos se saturan. Para que el resumen no se pierda:
+
+1. **El correo espera su resumen.** Si a una actuación le falta, el correo de esa vuelta no sale; `pg_cron` reintenta cada 10 minutos (`lanzar_avisos`, trabajo `barrido-sise-avisos`) hasta una hora después de detectada. El mensaje de WhatsApp o Telegram no espera.
+2. **Pasada la hora, el correo sale** con el texto publicado y la actuación queda marcada (`notificaciones.sin_resumen`).
+3. **Complemento.** En cada corrida de las 48 horas siguientes se vuelve a pedir ese resumen; cuando llega, sale un correo «resumen pendiente de N actuaciones» y se quita la marca.
+
+Migraciones `20261220150000_resumen_garantizado.sql` y `20261220150100_avisos_horario.sql`.
+
+## API: alta masiva, edición, llaves por agente y bitácora (20-dic-2026)
+
+| Ruta | Qué hace |
+|---|---|
+| `POST /expedientes/lote`, `POST /folios/lote` | Alta masiva, hasta 100. Cada alta va por separado: la que falla no detiene a las demás |
+| `PATCH /expedientes/{ref}` | `{nombre?, monitoreo?}`: renombra, pausa o reanuda sin dar de baja |
+| `PATCH /folios/{ref}` | `{nombre}` |
+| `GET /bitacora?limite=N` | Qué hizo cada llave |
+| `GET /llaves`, `POST /llaves {nombre, admin?}`, `DELETE /llaves/{id o nombre}` | Solo llaves de administración. La llave nueva se muestra una única vez; la base guarda su huella |
+
+Cada operación de escritura queda en `bitacora` con la llave que la hizo (`api_anotar`). Migración `20261220150200_api_agentes.sql`.
+
+El conector MCP y el aviso de novedades a otros agentes viven fuera de este repositorio, en la infraestructura privada del despacho; ambos usan solo esta API.
