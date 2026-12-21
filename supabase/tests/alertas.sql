@@ -77,6 +77,12 @@ SELECT jsonb_array_length(actuaciones) = 2 AND jsonb_array_length(folios) = 1 AN
   FROM robot_alertas_pendientes();
 SELECT robot_guardar_resumenes(jsonb_build_array(jsonb_build_object('actuacion_id', (:'acts'::uuid[])[1], 'resumen', 'El juzgado concedió el amparo.')), 'modelo-de-prueba') = 1 AS guarda_resumen;
 SELECT count(*) = 1 AS resumen_viaja_en_el_aviso FROM robot_alertas_pendientes(), jsonb_array_elements(actuaciones) x WHERE x->>'resumen' = 'El juzgado concedió el amparo.';
+-- Con un correo de avisos distinto del de la cuenta, los avisos van a ése.
+UPDATE usuarios SET correo_avisos = 'avisos@prueba.test' WHERE id = :'ana';
+SELECT bool_and(email = 'avisos@prueba.test') AS usa_el_correo_de_avisos FROM robot_alertas_pendientes();
+UPDATE usuarios SET correo_avisos = NULL WHERE id = :'ana';
+SELECT bool_and(email = 'a@prueba.test') AS sin_el_vuelve_al_de_la_cuenta FROM robot_alertas_pendientes();
+
 -- El correo sale con una actuación sin resumen: queda marcada y entra a la lista de complementos.
 SELECT robot_registrar_alertas(:'ana', 'correo', 'enviado', :'acts', ARRAY[:'folio_a']::uuid[], 'sender:1', NULL, ARRAY[(:'acts'::uuid[])[2]]) = 3 AS registra_correo;
 SELECT count(*) = 0 AS nada_pendiente_tras_el_correo FROM robot_alertas_pendientes();
