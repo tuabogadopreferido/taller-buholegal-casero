@@ -106,8 +106,43 @@ UPDATE informes_turno SET intentos = 1, enviado_en = now() - interval '10 minute
 INSERT INTO net._http_response SELECT solicitud_id, 200, '{"success": false, "message":"Daily limit"}', NULL FROM informes_turno WHERE email = 'b@prueba.test';
 SELECT informe_turno_enviar(:'inicio') = 1 AND (SELECT confirmado_en IS NULL FROM informes_turno WHERE email = 'b@prueba.test') AS exito_falso_no_confirma;
 
-SELECT NOT has_function_privilege('authenticated', 'informe_turno_enviar(timestamptz)', 'EXECUTE')
-   AND NOT has_function_privilege('authenticated', 'informe_turno(uuid, timestamptz, timestamptz)', 'EXECUTE')
+-- 5. Informe por corrida: solo los expedientes de la tanda de esa corrida, más los folios.
+DELETE FROM informes_turno; DELETE FROM net.pedidos; DELETE FROM net._http_response;
+UPDATE asuntos SET tanda = 0 WHERE id = (SELECT asunto_id FROM expedientes WHERE id = :'e1');
+UPDATE asuntos SET tanda = 1 WHERE id IN (SELECT asunto_id FROM expedientes WHERE id IN (:'e2', :'e5'));
+UPDATE asuntos SET tanda = 2 WHERE id = (SELECT asunto_id FROM expedientes WHERE id = :'e3');
+SELECT informe_turno(:'da', :'inicio', now(), 0::smallint) AS i \gset
+SELECT (:'i'::jsonb->>'expedientes_total')::int = 1 AND (:'i'::jsonb->>'folios_total')::int = 1 AND (:'i'::jsonb->>'exito')::boolean
+   AND :'i'::jsonb->'expedientes'->0->>'nombre' LIKE 'Alfa%' AS corrida_solo_su_tanda;
+SELECT informe_turno_correo(jsonb_set(:'i'::jsonb, '{hora}', '"10:00"')) AS c \gset
+SELECT :'c'::jsonb->>'asunto' LIKE 'Lawgic Amparo: corrida de las 10:00 completa · 1 expediente y 1 folio (%' AS asunto_de_corrida;
+SELECT :'c'::jsonb->>'texto' LIKE 'Lawgic Amparo · corrida del %' AND :'c'::jsonb->>'texto' LIKE '%en la corrida de las 10:00 del %'
+   AND :'c'::jsonb->>'html' NOT LIKE '%Beta%' AND :'c'::jsonb->>'html' NOT LIKE '%Gama%' AS correo_de_corrida;
+-- Una corrida que no corrió: lista lo suyo y nada de las otras tandas.
+SELECT informe_turno_correo(jsonb_set(informe_turno(:'da', now() + interval '1 minute', now() + interval '2 minutes', 2::smallint), '{hora}', '"11:00"')) AS c \gset
+SELECT :'c'::jsonb->>'asunto' LIKE 'Lawgic Amparo: el robot no corrió a las 11:00 · 2 sin revisar (%' AND :'c'::jsonb->>'html' LIKE '%Gama%'
+   AND :'c'::jsonb->>'html' NOT LIKE '%Alfa%' AS corrida_que_no_corrio;
+-- Para que la prueba no dependa de la hora en que se corre, el recién llegado queda fuera de toda corrida de hoy.
+UPDATE expedientes SET creado_en = now() + interval '2 days' WHERE id = :'e6';
+-- El reloj: a los 20 minutos de la corrida todavía no manda; a los 25, sí, y solo esa corrida.
+SELECT ((now() AT TIME ZONE 'America/Mexico_City')::date + time '10:00') AT TIME ZONE 'America/Mexico_City' AS diez \gset
+SELECT informe_corridas_vencidas(:'diez'::timestamptz + interval '20 minutes') = 0 AS antes_de_25_no_manda;
+SELECT informe_corridas_vencidas(:'diez'::timestamptz + interval '25 minutes') = 1 AS a_los_25_manda;
+SELECT count(*) = 1 AND bool_and(turno = :'diez'::timestamptz) AS solo_la_de_las_diez FROM informes_turno;
+SELECT body->>'subject' LIKE '%las 10:00%' AND body->'to'->>'email' = 'a@prueba.test' AS corrida_de_las_diez_a_ana FROM net.pedidos;
+-- A los 55 minutos toca la de las 10:30 (Ana y Beto tienen expediente en esa tanda); la de las 10:00 sigue esperando respuesta.
+UPDATE informes_turno SET enviado_en = now() - interval '1 minute';
+SELECT informe_corridas_vencidas(:'diez'::timestamptz + interval '55 minutes') = 2 AS a_los_55_manda_dos;
+SELECT count(*) = 2 AS son_de_la_de_diez_y_media FROM informes_turno WHERE turno = :'diez'::timestamptz + interval '30 minutes';
+SELECT count(*) = 2 AND bool_and(body->>'subject' LIKE '%las 10:30%') AS asunto_de_diez_y_media FROM net.pedidos WHERE id > (SELECT min(id) FROM net.pedidos);
+-- Pasada una hora la corrida ya no se atiende; en la tarde se atienden las de la tarde.
+SELECT informe_corridas_vencidas(:'diez'::timestamptz + interval '3 hours') = 0 AS fuera_de_horario_no_manda;
+SELECT informe_corridas_vencidas(:'diez'::timestamptz + interval '9 hours 25 minutes') = 1 AS en_la_tarde_manda;
+SELECT count(*) = 1 AS es_la_de_las_siete FROM informes_turno WHERE turno = :'diez'::timestamptz + interval '9 hours';
+
+SELECT NOT has_function_privilege('authenticated', 'informe_turno_enviar(timestamptz, smallint)', 'EXECUTE')
+   AND NOT has_function_privilege('authenticated', 'informe_corridas_vencidas(timestamptz)', 'EXECUTE')
+   AND NOT has_function_privilege('authenticated', 'informe_turno(uuid, timestamptz, timestamptz, smallint)', 'EXECUTE')
    AND NOT has_function_privilege('authenticated', 'informe_secreto(text)', 'EXECUTE')
    AND NOT has_table_privilege('authenticated', 'informes_turno', 'SELECT') AS reservado;
 ROLLBACK;

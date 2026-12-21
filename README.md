@@ -181,14 +181,15 @@ Además del usuario, que recibe todo, cada expediente admite **hasta cinco corre
 - **Constancia:** tabla `avisos_externos` (correo, actuación, estado, id del proveedor). Cada cambio de la lista queda en la bitácora.
 - Base: `20261220170000_correos_por_expediente.sql` (`expediente_correos`, `expediente_correos_guardar`, `robot_avisos_externos_pendientes`). Pruebas: `supabase/tests/correos.sql`.
 
-## Informe del turno por correo (20-dic-2026)
+## Informe de cada corrida por correo (20 y 21-dic-2026)
 
-Al terminar cada turno, cada administrador del despacho recibe un correo con el resultado del robot.
+Después de cada corrida, cada administrador del despacho recibe un correo con el resultado del robot. Son seis al día, uno por corrida.
 
-- **Éxito** (revisó todo): asunto «revisión de la mañana completa · N expedientes y M folios» y la lista con viñetas de los expedientes y de los folios. Al lado de cada uno va la nota que corresponda: actuaciones nuevas, «el SISE no lo localiza», folio turnado o sin turno.
-- **Fallo** (quedó algo sin revisar): asunto «revisión incompleta · N sin revisar» o «el robot no corrió», y la lista con viñetas solo de lo que faltó, con el motivo (el error que devolvió el SISE o el portal, o «no se consultó»).
-- Sale a las **11:30** y a las **20:30** (UTC-6), media hora después de la última tanda, cuando ya pasaron sus dos rescates. A los 40 y a los 50 minutos se confirma que el proveedor de correo lo aceptó; si no, se reintenta. Tres intentos como máximo.
+- **Éxito** (revisó todo): asunto «corrida de las 10:00 completa · N expedientes y M folios» y la lista con viñetas de los expedientes de esa tanda y de los folios. Al lado de cada uno va la nota que corresponda: actuaciones nuevas, «el SISE no lo localiza», folio turnado o sin turno.
+- **Fallo** (quedó algo sin revisar): asunto «corrida de las 10:00 incompleta · N sin revisar» o «el robot no corrió a las 10:00», y la lista con viñetas solo de lo que faltó, con el motivo (el error que devolvió el SISE o el portal, o «no se consultó»).
+- Sale a los **25 minutos** de iniciada la corrida, cuando ya pasaron sus dos rescates: **10:25, 10:55 y 11:25; 19:25, 19:55 y 20:25** (UTC-6). Cada diez minutos, durante la hora siguiente, se confirma que el proveedor de correo lo aceptó; si no, se reintenta. Tres intentos como máximo.
 - El correo lo manda la **base de datos** (pg_cron y pg_net, directo a Sender), no la función `barrido-sise`. Por eso también llega cuando la función está caída o se quedó sin tiempo de procesador.
-- Cuenta como revisado el expediente con una revisión iniciada dentro del turno y con respuesta del SISE; una revisión con error no cuenta. El folio, si se consultó en el turno y el portal respondió. Lo dado de alta con el turno ya iniciado no se espera en ese turno.
-- Llaves en Vault: `sender_api_token` y `correo_remitente`. Constancia de cada envío en `informes_turno` (turno, destinatario, resultado, intentos, confirmación).
-- Base: `20261220190000_informe_turno.sql` (`informe_turno`, `informe_turno_correo`, `informe_turno_enviar`) y `20261220190100_informe_turno_horario.sql`. Pruebas: `supabase/tests/informe.sql`.
+- Cuenta como revisado el expediente con una revisión iniciada desde la hora de la corrida y con respuesta del SISE; una revisión con error no cuenta. El folio, si se consultó desde esa hora y el portal respondió (los folios se consultan en las tres corridas). Lo dado de alta con la corrida ya iniciada no se espera en esa corrida.
+- El horario de las corridas está escrito en dos lugares que deben coincidir: `20261220130100_tandas_horario.sql` (cuándo corre cada tanda) y `informe_corridas_vencidas()` (de qué corrida toca informar).
+- Llaves en Vault: `sender_api_token` y `correo_remitente`. Constancia de cada envío en `informes_turno` (hora de la corrida, destinatario, resultado, intentos, confirmación).
+- Base: `20261220190000_informe_turno.sql` y `20261221100000_informe_por_corrida.sql` (`informe_turno`, `informe_turno_correo`, `informe_turno_enviar`, `informe_corridas_vencidas`); horario en `20261221100100_informe_por_corrida_horario.sql`. `informe_turno()` sin tanda sigue dando el turno completo. Pruebas: `supabase/tests/informe.sql`.
