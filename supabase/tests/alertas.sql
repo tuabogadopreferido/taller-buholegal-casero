@@ -66,6 +66,20 @@ SELECT rescatar_barrido(now() - interval '1 day') IS NULL AS rescate_no_relanza_
 SELECT robot_registrar_alertas(:'ana', 'telegram', 'fallido', :'acts', ARRAY[:'folio_a']::uuid[], NULL, 'tarde') = 0 AS enviado_no_se_degrada;
 SELECT count(*) = 6 AS sin_duplicados FROM notificaciones WHERE usuario_id = :'ana';
 
+-- El correo es una vía aparte: aunque el mensaje ya salió, el correo sigue pendiente hasta enviarse.
+INSERT INTO preferencias_alerta (despacho_id, usuario_id, evento, canal, creada_en)
+SELECT despacho_id, usuario_id, ev::evento_alerta, 'correo', now() - interval '3 hours'
+  FROM membresias, (VALUES ('actuacion_nueva'), ('folio_turnado')) e(ev) WHERE usuario_id = :'ana';
+SELECT jsonb_array_length(actuaciones) = 2 AND jsonb_array_length(folios) = 1 AND email = 'a@prueba.test' AND canales @> '{correo}'
+       AND (actuaciones->0->>'por_correo')::boolean AND NOT (actuaciones->0->>'por_mensaje')::boolean
+       AND (folios->0->>'por_correo')::boolean AND NOT (folios->0->>'por_mensaje')::boolean
+       AND actuaciones->0 ? 'sintesis' AND actuaciones->0 ? 'resumen' AS correo_pendiente_aparte
+  FROM robot_alertas_pendientes();
+SELECT robot_guardar_resumenes(jsonb_build_array(jsonb_build_object('actuacion_id', (:'acts'::uuid[])[1], 'resumen', 'El juzgado concedió el amparo.')), 'modelo-de-prueba') = 1 AS guarda_resumen;
+SELECT count(*) = 1 AS resumen_viaja_en_el_aviso FROM robot_alertas_pendientes(), jsonb_array_elements(actuaciones) x WHERE x->>'resumen' = 'El juzgado concedió el amparo.';
+SELECT robot_registrar_alertas(:'ana', 'correo', 'enviado', :'acts', ARRAY[:'folio_a']::uuid[], 'sender:1') = 3 AS registra_correo;
+SELECT count(*) = 0 AS nada_pendiente_tras_el_correo FROM robot_alertas_pendientes();
+
 -- Quien solo pide sentencias y suspensiones no recibe los acuerdos de trámite.
 DELETE FROM notificaciones;
 UPDATE preferencias_alerta SET activo = false WHERE usuario_id = :'ana' AND evento = 'actuacion_nueva';

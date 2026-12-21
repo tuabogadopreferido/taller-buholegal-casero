@@ -160,7 +160,7 @@ function verExpedientes() {
   $("#vista").innerHTML = `
   <div class="page">
     <div class="page-head"><div><div class="eyebrow">${esc(estado.despacho?.nombre || "")}</div><h1>Expedientes</h1>
-      <p>Cada expediente se revisa en el SISE a las 8:00 y a las 19:00. Lo nuevo aparece marcado hasta que lo abres.</p></div></div>
+      <p>Cada expediente se revisa en el SISE dos veces al día: entre 10:00 y 11:00, y entre 19:00 y 20:00. Lo nuevo aparece marcado hasta que lo abres.</p></div></div>
     ${foliosPorAvisar().map((f) => `<div class="msg ok" style="cursor:pointer" data-folio-aviso="${f.id}"><b>El folio ${esc(f.folio)} ya fue turnado:</b> expediente ${esc(f.numero_expediente || "")} · ${esc(f.organo_nombre || "")}. ${f.expediente_id ? "Ya está dado de alta y en monitoreo." : "Falta completar el alta."}</div>`).join("")}
     <div class="kpis">
       <div class="card kpi"><div class="lbl">Expedientes vigilados</div><div class="val">${estado.expedientes.filter((e) => e.monitoreo_activo).length}</div></div>
@@ -185,7 +185,8 @@ function verExpedientes() {
 function proximaRevision() {
   const ahora = new Date(new Date().toLocaleString("en-US", { timeZone: TZ }));
   const h = ahora.getHours();
-  return h < 8 ? "8:00 <small>hoy</small>" : h < 19 ? "19:00 <small>hoy</small>" : "8:00 <small>mañana</small>";
+  // Dos turnos de tres tandas: 10:00, 10:30 y 11:00, y 19:00, 19:30 y 20:00.
+  return h < 10 ? "10:00 <small>hoy</small>" : h < 19 ? "19:00 <small>hoy</small>" : "10:00 <small>mañana</small>";
 }
 
 // ---------- folios sin expediente ----------
@@ -203,7 +204,7 @@ async function verFolios() {
   $("#vista").innerHTML = `
   <div class="page">
     <div class="page-head"><div><div class="eyebrow">${esc(estado.despacho?.nombre || "")}</div><h1>Folios sin expediente</h1>
-      <p>Demandas presentadas por el Portal de Servicios en Línea que todavía no tienen número. El robot consulta cada folio a las 8:00 y a las 19:00; cuando el portal informa el juzgado y el expediente, lo da de alta y empieza a vigilarlo en el SISE.</p></div>
+      <p>Demandas presentadas por el Portal de Servicios en Línea que todavía no tienen número. El robot consulta cada folio seis veces al día (10:00, 10:30 y 11:00; 19:00, 19:30 y 20:00); cuando el portal informa el juzgado y el expediente, lo da de alta y empieza a vigilarlo en el SISE.</p></div>
       ${puede ? '<div><button class="btn btn-dark" id="alta-folio">+ Seguir un folio</button></div>' : ""}</div>
     ${estado.foliosError ? `<div class="msg err">No se pudieron leer los folios: ${esc(estado.foliosError)}</div>` : ""}
     <div class="card">${fs.length ? `
@@ -376,7 +377,7 @@ async function verExpediente(id) {
           <div class="fact" style="grid-column:1/-1;border-right:0;border-bottom:0"><small>Audiencia constitucional</small><b>${audCons ? esc(audCons + (horaCons ? " · " + horaCons + " h" : "")) : "—"}</b></div>
         </div></div>
         <div class="dark-card"><div class="eyebrow" style="color:#7FE3C3">Monitoreo</div>
-          <h3 style="margin-top:8px">${e.monitoreo_activo ? "Activo: 8:00 y 19:00" : "En pausa"}</h3>
+          <h3 style="margin-top:8px">${e.monitoreo_activo ? "Activo: mañana y tarde" : "En pausa"}</h3>
           <p>Última revisión: ${fechaHora(e.ultima_revision_en)}</p>
           ${puedeEditar ? `<button class="btn btn-sm" style="background:#fff;color:var(--ink);margin-top:14px" id="pausa">${e.monitoreo_activo ? "Pausar monitoreo" : "Reanudar monitoreo"}</button>` : ""}
         </div>

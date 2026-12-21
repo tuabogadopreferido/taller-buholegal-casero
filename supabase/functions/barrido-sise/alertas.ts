@@ -7,8 +7,14 @@
 // enviar. Si está cerrada, o el envío falla, se usa Telegram. Lo que no sale por ningún
 // canal queda pendiente y se reintenta en la corrida siguiente.
 //
-// Secretos de la función: KAPSO_API_KEY, KAPSO_PHONE_NUMBER_ID, TELEGRAM_BOT_TOKEN y,
-// opcional, APP_URL. Sin los de un canal, ese canal se omite.
+// Correo: además del mensaje, el usuario puede pedir UN correo por corrida (canal 'correo').
+// Lleva, por cada actuación, el resumen que redacta el robot con un modelo de lenguaje y,
+// debajo, el texto publicado en el SISE. Sale por la API transaccional de Sender. Mensaje y
+// correo son independientes: cada uno se registra y se reintenta por separado.
+//
+// Secretos de la función: KAPSO_API_KEY, KAPSO_PHONE_NUMBER_ID, TELEGRAM_BOT_TOKEN,
+// SENDER_API_TOKEN, ALERTAS_FROM_EMAIL, OPENROUTER_API_KEY y, opcionales, APP_URL y
+// RESUMEN_MODELO. Sin los de un canal, ese canal se omite.
 
 // deno-lint-ignore no-explicit-any
 type Cliente = any;
@@ -16,13 +22,15 @@ type Cliente = any;
 export interface ActuacionNueva {
   actuacion_id: string; expediente_id: string; nombre_interno: string; numero: string;
   tipo_asunto: string; organo: string; fecha: string; titulo: string; destacada: boolean;
+  sintesis?: string | null; resumen?: string | null; por_mensaje?: boolean; por_correo?: boolean;
 }
 export interface FolioTurnado {
   folio_id: string; folio: string; nombre_interno: string; organo_nombre: string | null;
   tipo_asunto_pjf: string | null; numero_expediente: string | null; en_monitoreo: boolean; pendiente_de: string | null;
+  por_mensaje?: boolean; por_correo?: boolean;
 }
 export interface Pendientes {
-  usuario_id: string; nombre: string; whatsapp: string | null; telegram_chat_id: string | null;
+  usuario_id: string; nombre: string; email?: string | null; whatsapp: string | null; telegram_chat_id: string | null;
   canales: string[] | null; actuaciones: ActuacionNueva[]; folios: FolioTurnado[];
 }
 interface Envio { ok: boolean; id?: string; error?: string }
@@ -147,6 +155,138 @@ export async function enviarTelegram(chatId: string, texto: string): Promise<Env
   } catch (e) { return { ok: false, error: String((e as Error).message ?? e).slice(0, 300) }; }
 }
 
+// ---------------------------------------------------------------------------
+// Resumen de cada actuación
+// ---------------------------------------------------------------------------
+// Modelo por OpenRouter. Se cambia con el secreto RESUMEN_MODELO (p. ej. anthropic/claude-haiku-5.5,
+// más barato). Los modelos Claude actuales razonan siempre y rechazan `temperature`: no se
+// manda, y max_tokens deja margen para el razonamiento además del resumen.
+const MODELO = () => Deno.env.get("RESUMEN_MODELO") ?? "anthropic/claude-opus-5.5";
+const MIN_PARA_RESUMIR = 220;   // un texto más corto ya es su propio resumen
+const INSTRUCCION = `Eres asistente de un despacho de abogados en México. Recibirás el texto de una actuación de un juicio federal publicada en el SISE.
+Resume en una a tres oraciones, en español llano, lo que el órgano jurisdiccional acordó, ordenó o resolvió.
+Menciona plazos, fechas, apercibimientos y a quién se dirigen solo si el texto los contiene.
+No agregues consecuencias, recomendaciones ni datos que no estén en el texto.
+Si el texto es un fragmento o no permite saber qué se resolvió, dilo en una oración.
+Responde solo con el resumen, sin encabezados ni viñetas.`;
+
+/** Texto publicado de la actuación: la síntesis si existe; si no, el renglón de la lista. */
+export const textoPublicado = (a: ActuacionNueva) => (a.sintesis?.trim() || a.titulo || "").replace(/\s+/g, " ").trim();
+
+/** Pide el resumen al modelo. Devuelve null si no hay llave, si falla o si no hace falta. */
+export async function resumir(a: ActuacionNueva): Promise<string | null> {
+  const key = Deno.env.get("OPENROUTER_API_KEY");
+  const texto = textoPublicado(a);
+  if (!key || texto.length < MIN_PARA_RESUMIR) return null;
+  try {
+    const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", "X-Title": "Lawgic Amparo" },
+      body: JSON.stringify({
+        model: MODELO(), max_tokens: 4000, reasoning: { effort: "low", exclude: true },
+        messages: [{ role: "system", content: INSTRUCCION }, { role: "user", content: texto.slice(0, 12_000) }],
+      }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const j = await r.json().catch(() => ({}));
+    const out = String(j?.choices?.[0]?.message?.content ?? "").replace(/\s+/g, " ").trim();
+    if (!r.ok || !out) { console.warn(`resumen: el modelo respondió ${r.status}: ${JSON.stringify(j).slice(0, 200)}`); return null; }
+    return out;
+  } catch (e) { console.warn("resumen: no se pudo generar", e); return null; }
+}
+
+/** Completa los resúmenes que falten (de cuatro en cuatro) y los guarda en la base. */
+async function completarResumenes(admin: Cliente, acts: ActuacionNueva[]) {
+  const faltan = acts.filter((a) => !a.resumen && textoPublicado(a).length >= MIN_PARA_RESUMIR).slice(0, 30);
+  const nuevos: { actuacion_id: string; resumen: string }[] = [];
+  for (let i = 0; i < faltan.length; i += 4) {
+    await Promise.all(faltan.slice(i, i + 4).map(async (a) => {
+      const r = await resumir(a);
+      if (r) { a.resumen = r; nuevos.push({ actuacion_id: a.actuacion_id, resumen: r }); }
+    }));
+  }
+  if (nuevos.length) {
+    const { error } = await admin.rpc("robot_guardar_resumenes", { p_resumenes: nuevos, p_modelo: MODELO() });
+    if (error) console.error("resumen: no se pudieron guardar", error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Correo
+// ---------------------------------------------------------------------------
+const esc = (s: string) => (s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const MAX_TEXTO_CORREO = 2500;   // caracteres del texto publicado por actuación
+
+function encabezado(p: Pendientes) {
+  const expedientes = new Set(p.actuaciones.map((a) => a.expediente_id)).size;
+  const partes: string[] = [];
+  if (p.actuaciones.length) partes.push(`${p.actuaciones.length} ${p.actuaciones.length === 1 ? "actuación nueva" : "actuaciones nuevas"} en ${expedientes} ${expedientes === 1 ? "expediente" : "expedientes"}`);
+  if (p.folios.length) partes.push(`${p.folios.length} ${p.folios.length === 1 ? "folio turnado" : "folios turnados"}`);
+  return partes.join(" y ");
+}
+
+/** Un solo correo con todo lo nuevo: número de expediente, resumen del robot y texto publicado. */
+export function armarCorreo(p: Pendientes, ahora: Date, appUrl: string): { asunto: string; html: string; texto: string } {
+  const cuando = horaCorrida(ahora), cuenta = encabezado(p);
+  const organo = (a: ActuacionNueva) => a.organo.replace(/,?\s+con residencia en\s+/i, ", ");
+  const numero = (a: ActuacionNueva) => `${SIGLAS[a.tipo_asunto] ? SIGLAS[a.tipo_asunto] + " " : ""}${a.numero}`;
+
+  const bloque = (a: ActuacionNueva) => {
+    const publicado = textoPublicado(a);
+    const resumen = a.resumen?.trim() || (publicado.length < MIN_PARA_RESUMIR ? publicado : "");
+    const muestraTexto = publicado && publicado !== resumen;
+    return `<div style="border:1px solid #e2e5ea;border-radius:8px;padding:14px 16px;margin:0 0 12px">
+<div style="font:700 16px Arial,sans-serif;color:#0f2a4a">${esc(numero(a))} <span style="font-weight:400;color:#5b6676">· ${esc(a.nombre_interno)}</span></div>
+<div style="font:13px Arial,sans-serif;color:#5b6676;margin:2px 0 10px">${esc(organo(a))} · acuerdo del ${esc(fechaCorta(a.fecha))}</div>
+${resumen ? `<div style="font:15px/1.5 Georgia,serif;color:#1b2430"><b style="font:700 12px Arial,sans-serif;color:#0f2a4a;letter-spacing:.04em">RESUMEN</b><br>${esc(resumen)}</div>`
+          : `<div style="font:13px Arial,sans-serif;color:#8a5a00">No se pudo generar el resumen; abajo va el texto publicado.</div>`}
+${muestraTexto ? `<div style="font:12px/1.5 Arial,sans-serif;color:#5b6676;margin-top:10px;padding-top:10px;border-top:1px solid #eef0f3"><b>Texto publicado en el SISE</b><br>${esc(corto(publicado, MAX_TEXTO_CORREO))}</div>` : ""}
+</div>`;
+  };
+  const bloqueFolio = (f: FolioTurnado) => {
+    const destino = [f.organo_nombre, f.numero_expediente && `expediente ${f.numero_expediente}`].filter(Boolean).join(", ");
+    const estado = f.en_monitoreo ? "Ya está en monitoreo." : `Falta completar el alta${f.pendiente_de ? ` (${f.pendiente_de})` : ""}.`;
+    return `<div style="border:1px solid #e2e5ea;border-radius:8px;padding:14px 16px;margin:0 0 12px">
+<div style="font:700 16px Arial,sans-serif;color:#0f2a4a">Folio ${esc(f.folio)} <span style="font-weight:400;color:#5b6676">· ${esc(f.nombre_interno)}</span></div>
+<div style="font:15px/1.5 Georgia,serif;color:#1b2430;margin-top:6px">${esc(destino || "Turnado")}. ${esc(estado)}</div></div>`;
+  };
+  const seccion = (titulo: string, bloques: string[]) => bloques.length
+    ? `<h2 style="font:700 13px Arial,sans-serif;color:#0f2a4a;letter-spacing:.06em;text-transform:uppercase;margin:22px 0 10px">${esc(titulo)}</h2>${bloques.join("\n")}` : "";
+  const destacadas = p.actuaciones.filter((a) => a.destacada), otras = p.actuaciones.filter((a) => !a.destacada);
+
+  const html = `<!doctype html><html lang="es"><body style="margin:0;background:#f4f5f7">
+<div style="max-width:680px;margin:0 auto;padding:24px 16px;background:#ffffff">
+<div style="border-top:3px solid #0f2a4a;border-bottom:1px solid #0f2a4a;padding:10px 0;font:700 18px Arial,sans-serif;color:#0f2a4a">Lawgic Amparo <span style="font-weight:400;font-size:13px;color:#5b6676">· revisión del ${esc(cuando)}</span></div>
+<p style="font:15px Arial,sans-serif;color:#1b2430;margin:16px 0 0">${esc(cuenta)}</p>
+${seccion("Folios turnados", p.folios.map(bloqueFolio))}
+${seccion("Sentencias, resoluciones y suspensiones", destacadas.map(bloque))}
+${seccion(destacadas.length ? "Otros acuerdos" : "Acuerdos", otras.map(bloque))}
+<p style="font:14px Arial,sans-serif;margin:22px 0 0"><a href="${esc(appUrl)}" style="color:#0f2a4a">Abrir Lawgic Amparo</a></p>
+<p style="font:11px/1.5 Arial,sans-serif;color:#8a93a0;margin:18px 0 0;border-top:1px solid #eef0f3;padding-top:10px">El resumen lo redacta un modelo de lenguaje a partir del texto publicado en el SISE y puede contener errores. El texto publicado va debajo de cada resumen; la fuente oficial es el expediente.</p>
+</div></body></html>`;
+
+  const linea = (a: ActuacionNueva) => `${numero(a)} · ${a.nombre_interno}\n${organo(a)} · acuerdo del ${fechaCorta(a.fecha)}\n${a.resumen?.trim() || corto(textoPublicado(a), 600)}`;
+  const texto = [`Lawgic Amparo · revisión del ${cuando}`, cuenta, "",
+    ...p.folios.map((f) => renglonFolio(f).replace(/^• /, "")), ...[...destacadas, ...otras].map(linea), "", appUrl].join("\n\n").replace(/\n{3,}/g, "\n\n");
+  return { asunto: `Lawgic Amparo: ${cuenta} (${cuando})`, html, texto };
+}
+
+export async function enviarCorreo(para: { email: string; nombre: string }, c: { asunto: string; html: string; texto: string }): Promise<Envio> {
+  const token = Deno.env.get("SENDER_API_TOKEN"), de = Deno.env.get("ALERTAS_FROM_EMAIL");
+  if (!token || !de) return { ok: false, error: "Correo sin configurar en la función" };
+  try {
+    const r = await fetch("https://api.sender.net/v2/message/send", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ from: { email: de, name: "Lawgic Amparo" }, to: { email: para.email, name: para.nombre }, subject: c.asunto, html: c.html, text: c.texto }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j?.success === false) return { ok: false, error: `Sender ${r.status}: ${JSON.stringify(j).slice(0, 300)}` };
+    return { ok: true, id: `sender:${j?.emailId ?? j?.data?.emailId ?? j?.data?.id ?? j?.id ?? "aceptado"}` };
+  } catch (e) { return { ok: false, error: String((e as Error).message ?? e).slice(0, 300) }; }
+}
+
 /** Manda lo pendiente. Devuelve cuántos usuarios recibieron aviso. */
 export async function enviarAlertas(admin: Cliente): Promise<number> {
   const { data, error } = await admin.rpc("robot_alertas_pendientes");
@@ -155,25 +295,45 @@ export async function enviarAlertas(admin: Cliente): Promise<number> {
   let avisados = 0;
   for (const p of (data ?? []) as Pendientes[]) {
     const canales = p.canales ?? [];
-    const lote = { p_usuario: p.usuario_id, p_actuaciones: p.actuaciones.map((a) => a.actuacion_id), p_folios: p.folios.map((f) => f.folio_id) };
-    const registrar = (canal: string, e: Envio) =>
-      admin.rpc("robot_registrar_alertas", { ...lote, p_canal: canal, p_estado: e.ok ? "enviado" : "fallido", p_id_proveedor: e.id ?? null, p_error: e.error ?? null });
     const ahora = new Date();
+    const registrar = (canal: string, e: Envio, acts: ActuacionNueva[], fols: FolioTurnado[]) =>
+      admin.rpc("robot_registrar_alertas", {
+        p_usuario: p.usuario_id, p_actuaciones: acts.map((a) => a.actuacion_id), p_folios: fols.map((f) => f.folio_id),
+        p_canal: canal, p_estado: e.ok ? "enviado" : "fallido", p_id_proveedor: e.id ?? null, p_error: e.error ?? null,
+      });
     let entregado = false;
-    if (canales.includes("whatsapp") && p.whatsapp) {
-      const e = await enviarWhatsApp(p.whatsapp, armarMensaje(p, ahora, appUrl, true));
-      await registrar("whatsapp", e);
-      entregado = e.ok;
-      if (!e.ok) console.warn(`alertas: WhatsApp no salió para ${p.usuario_id}: ${e.error}`);
+
+    // 1. Mensaje: WhatsApp y, si no sale, Telegram.
+    const mA = p.actuaciones.filter((a) => a.por_mensaje !== false), mF = p.folios.filter((f) => f.por_mensaje !== false);
+    if (mA.length + mF.length) {
+      const lote = { ...p, actuaciones: mA, folios: mF };
+      let salio = false;
+      if (canales.includes("whatsapp") && p.whatsapp) {
+        const e = await enviarWhatsApp(p.whatsapp, armarMensaje(lote, ahora, appUrl, true));
+        await registrar("whatsapp", e, mA, mF);
+        salio = e.ok;
+        if (!e.ok) console.warn(`alertas: WhatsApp no salió para ${p.usuario_id}: ${e.error}`);
+      }
+      if (!salio && canales.includes("telegram") && p.telegram_chat_id) {
+        const e = await enviarTelegram(p.telegram_chat_id, armarMensaje(lote, ahora, appUrl, false));
+        await registrar("telegram", e, mA, mF);
+        salio = e.ok;
+        if (!e.ok) console.warn(`alertas: Telegram no salió para ${p.usuario_id}: ${e.error}`);
+      }
+      if (salio) entregado = true;
+      else if (canales.some((c) => c === "whatsapp" || c === "telegram")) console.error(`alertas: ${mA.length + mF.length} avisos por mensaje de ${p.usuario_id} quedaron pendientes`);
     }
-    if (!entregado && canales.includes("telegram") && p.telegram_chat_id) {
-      const e = await enviarTelegram(p.telegram_chat_id, armarMensaje(p, ahora, appUrl, false));
-      await registrar("telegram", e);
-      entregado = e.ok;
-      if (!e.ok) console.warn(`alertas: Telegram no salió para ${p.usuario_id}: ${e.error}`);
+
+    // 2. Correo: uno solo, con el resumen de cada actuación.
+    const cA = p.actuaciones.filter((a) => a.por_correo), cF = p.folios.filter((f) => f.por_correo);
+    if (cA.length + cF.length && canales.includes("correo") && p.email) {
+      await completarResumenes(admin, cA);
+      const e = await enviarCorreo({ email: p.email, nombre: p.nombre }, armarCorreo({ ...p, actuaciones: cA, folios: cF }, ahora, appUrl));
+      await registrar("correo", e, cA, cF);
+      if (e.ok) entregado = true;
+      else console.error(`alertas: el correo de ${p.usuario_id} no salió: ${e.error}`);
     }
     if (entregado) avisados++;
-    else console.error(`alertas: ${lote.p_actuaciones.length + lote.p_folios.length} avisos de ${p.usuario_id} quedaron pendientes`);
   }
   return avisados;
 }

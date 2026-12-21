@@ -55,3 +55,25 @@ Deno.test("ventana de WhatsApp: toma el entrante más reciente del número, con 
   assertEquals(ultimoEntrante(msgs, "+52 000 000 0001"), 700);
   assertEquals(ultimoEntrante(msgs, "+520000000009"), 0);
 });
+
+import { armarCorreo, textoPublicado } from "../alertas.ts";
+
+Deno.test("correo: un solo correo con número de expediente, resumen del robot y texto publicado", () => {
+  const larga = "Visto el estado procesal de los autos, se tiene por rendido el informe justificado de la autoridad responsable y se da vista a la parte quejosa por el plazo de tres días para que manifieste lo que a su interés convenga. ".repeat(2);
+  const conResumen = { ...act(1, true), sintesis: larga, resumen: "El juzgado tuvo por rendido el informe y dio vista por tres días." };
+  const corta = { ...act(2), titulo: "AUDIENCIA CELEBRADA.", sintesis: null, resumen: null };
+  const sinResumen = { ...act(3, false, "e2"), sintesis: larga + " <b>&", resumen: null };
+  const c = armarCorreo({ ...base, actuaciones: [conResumen, corta, sinResumen] }, AHORA, "https://app.test");
+  assertEquals(c.asunto, "Lawgic Amparo: 3 actuaciones nuevas en 2 expedientes (20-dic 19:00)");
+  assertEquals(c.html.split("AI 124/2026").length - 1, 3);                       // un bloque por actuación
+  assert(c.html.includes("El juzgado tuvo por rendido el informe y dio vista por tres días."));
+  assert(c.html.includes("Texto publicado en el SISE"));
+  assert(c.html.indexOf("Sentencias, resoluciones y suspensiones") < c.html.indexOf("Otros acuerdos"));
+  // Un texto corto es su propio resumen y no se repite debajo.
+  assertEquals(c.html.split("AUDIENCIA CELEBRADA.").length - 1, 1);
+  // Sin resumen del modelo se dice, y el texto publicado va escapado.
+  assert(c.html.includes("No se pudo generar el resumen"));
+  assert(c.html.includes("&lt;b&gt;&amp;") && !c.html.includes("<b>&"));
+  assert(c.texto.includes("AI 124/2026 · Cliente · amparo laboral") && c.texto.endsWith("https://app.test"));
+  assertEquals(textoPublicado(corta), "AUDIENCIA CELEBRADA.");
+});

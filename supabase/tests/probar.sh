@@ -17,9 +17,11 @@ for m in "$R"/supabase/migrations/*.sql; do
     # pg_cron, pg_net y Vault solo existen en Supabase: se sustituye por un lanzador de mentira.
     *barrido_programado.sql) ;;
     *barrido_rescate.sql) q -c "CREATE FUNCTION lanzar_barrido(p_corrida timestamptz DEFAULT now()) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint'" ;;
+    *tandas_horario.sql) ;;
     *) q -f "$m" >/dev/null ;;
   esac
 done
+q -c "CREATE OR REPLACE FUNCTION lanzar_barrido(p_corrida timestamptz DEFAULT now(), p_tanda smallint DEFAULT NULL) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint'"
 echo "migraciones aplicadas: $(q -Atc 'SELECT count(*) FROM organos') órganos, $(q -Atc 'SELECT count(*) FROM organos WHERE activo') vigentes, $(q -Atc 'SELECT count(*) FROM circuitos') grupos"
 
 falla=0

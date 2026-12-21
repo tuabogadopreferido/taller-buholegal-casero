@@ -2,7 +2,7 @@
 
 Taller: monitoreo de expedientes de amparo del Poder Judicial de la Federación.
 
-El usuario da de alta sus expedientes federales y la aplicación los consulta en el SISE público del PJF todos los días a las 8:00 y a las 19:00 (UTC-6). Cada acuerdo o resolución nueva se guarda en la base de datos y aparece marcada en la app hasta que el usuario abre el expediente. Varios usuarios comparten un despacho, cada uno con su correo y su contraseña, y cada quien ve solo los expedientes que su rol le permite.
+El usuario da de alta sus expedientes federales y la aplicación los consulta en el SISE público del PJF todos los días en dos turnos, de 10:00 a 11:00 y de 19:00 a 20:00 (UTC-6). Cada acuerdo o resolución nueva se guarda en la base de datos y aparece marcada en la app hasta que el usuario abre el expediente. Varios usuarios comparten un despacho, cada uno con su correo y su contraseña, y cada quien ve solo los expedientes que su rol le permite.
 
 ## Piezas
 
@@ -18,7 +18,7 @@ El usuario da de alta sus expedientes federales y la aplicación los consulta en
 
 1. **Alta.** El usuario elige el tipo de asunto, el juzgado o tribunal y el número. `alta_expediente()` crea el asunto (una sola vez aunque lo sigan varios despachos) y el seguimiento del despacho. La app pide en ese momento la primera lectura del SISE.
 2. **Primera lectura.** Se guardan todos los acuerdos publicados, con la síntesis completa de los cinco más recientes, más NEUN, acto reclamado, audiencias y suspensiones. Esa carga no cuenta como novedad.
-3. **Barridos de las 8:00 y las 19:00.** `pg_cron` llama a la Edge Function con un token guardado en Vault. El robot revisa cada asunto con monitoreo activo, de cuatro en cuatro, y guarda los acuerdos y resoluciones que no tenía. Cada llamada trabaja unos 55 segundos y encadena la siguiente con la misma corrida. Si una llamada se corta, un rescate de pg_cron a los 15, 30 y 45 minutos de cada barrido retoma solo los expedientes que esa corrida dejó sin revisar.
+3. **Barridos en tres tandas por turno (10:00, 10:30 y 11:00; 19:00, 19:30 y 20:00).** `pg_cron` llama a la Edge Function con un token guardado en Vault. El robot revisa cada asunto con monitoreo activo, de cuatro en cuatro, y guarda los acuerdos y resoluciones que no tenía. Cada llamada trabaja unos 55 segundos y encadena la siguiente con la misma corrida. Si una llamada se corta, un rescate de pg_cron a los 15, 30 y 45 minutos de cada barrido retoma solo los expedientes que esa corrida dejó sin revisar.
 4. **Novedades.** Lo detectado después de la última vez que el usuario abrió el expediente aparece como «Nuevo». También hay un botón «Revisar ahora» por expediente.
 
 Lo que el SISE no publica no existe para el robot: un acuerdo sin publicar no aparece, y la síntesis es la del SISE, no el auto completo.
@@ -99,3 +99,21 @@ Al terminar cada corrida el robot manda **un mensaje por usuario** con lo nuevo:
 ## Tope de asuntos por llamada (20-dic-2026)
 
 El plan gratuito de Supabase corta una Edge Function por tiempo de procesador («CPU Time exceeded») tras unos 35 a 46 expedientes. La corrida terminaba solo gracias al rescate de los 15 minutos. Ahora cada llamada revisa 20 asuntos como máximo (`MAX_POR_LLAMADA`) y encadena la siguiente: 55 expedientes en tres llamadas y 12 segundos, sin corte.
+
+## Tres tandas por turno (20-dic-2026)
+
+La cartera se reparte en tres tandas (`asuntos.tanda`: 0, 1 y 2). Cada turno corre una tanda cada media hora: 10:00, 10:30 y 11:00 por la mañana; 19:00, 19:30 y 20:00 por la tarde (UTC-6). Cada expediente se sigue revisando dos veces al día.
+
+- **Reparto equitativo:** un asunto nuevo entra a la tanda con menos asuntos en monitoreo (`tanda_menos_llena()`, disparador en `asuntos`). `reequilibrar_tandas()` corre al inicio de cada turno y corrige el desbalance que dejan las bajas, hasta que las tandas difieran en uno como máximo.
+- **Cola por tanda:** `robot_asuntos_pendientes(corrida, límite, asunto, tanda)`. `lanzar_barrido(corrida, tanda)` manda la tanda a la función; `rescatar_barrido(corrida, tanda)` la retoma a los 10 y a los 20 minutos si le quedó algo.
+- **Folios:** se consultan en las seis corridas.
+- **Avisos:** al terminar cada tanda sale lo nuevo de esa tanda.
+- **Capacidad:** con 300 expedientes son 100 por tanda, cinco llamadas encadenadas de 20. Probado en base de datos con 300 asuntos (100 por tanda); en producción se ha medido con 55 (20 + 20 + 15 en 12 segundos).
+- Migraciones: `20261220130000_tandas_y_correo.sql` y `20261220130100_tandas_horario.sql` (esta última solo corre en Supabase: usa pg_cron).
+
+## Correo con resumen (20-dic-2026)
+
+Además del mensaje, el usuario puede pedir **un correo por corrida** (preferencia con canal `correo`). Por cada actuación lleva el número de expediente, el órgano, la fecha, el **resumen que redacta el robot** y, debajo, el texto publicado en el SISE. Mensaje y correo son independientes: cada uno se registra y se reintenta por separado.
+
+- **Envío:** API transaccional de Sender (`SENDER_API_TOKEN`, `ALERTAS_FROM_EMAIL`).
+- **Resumen:** un modelo Claude por OpenRouter (`OPENROUTER_API_KEY`; modelo en `RESUMEN_MODELO`, por omisión `anthropic/claude-opus-5.5`). Se guarda en `actuaciones.resumen`. Un texto de menos de 220 caracteres es su propio resumen. Si el modelo no responde, el correo sale con el texto publicado y lo dice.

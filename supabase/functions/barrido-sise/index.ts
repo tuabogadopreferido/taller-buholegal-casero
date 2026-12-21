@@ -1,8 +1,9 @@
 // Edge Function `barrido-sise`: el robot de monitoreo de Lawgic Amparo.
 //
 // Dos formas de llamarla:
-//   * Programada (pg_cron, 8:00 y 19:00 UTC-6): encabezado `x-barrido-token`. Revisa en el
-//     SISE todos los asuntos con monitoreo activo. Responde de inmediato y trabaja en segundo
+//   * Programada (pg_cron; tres tandas por turno: 10:00, 10:30 y 11:00, y 19:00, 19:30 y 20:00
+//     UTC-6): encabezado `x-barrido-token` y {corrida, tanda}. Revisa en el SISE los asuntos
+//     con monitoreo activo de esa tanda. Responde de inmediato y trabaja en segundo
 //     plano; si se le acaba el tiempo, se vuelve a llamar con la misma corrida.
 //   * Desde la app: `Authorization: Bearer <sesión del usuario>` y {asunto_id}. Revisa ese
 //     asunto en ese momento, solo si el usuario tiene acceso a él. Con {folio_id} consulta
@@ -81,7 +82,7 @@ async function enParalelo<T, R>(items: T[], n: number, fn: (x: T) => Promise<R>)
   return salida;
 }
 
-async function barridoCompleto(corrida: string, token: string) {
+async function barridoCompleto(corrida: string, token: string, tanda: number | null) {
   const inicio = Date.now();
   let revisados = 0;
 
@@ -104,10 +105,10 @@ async function barridoCompleto(corrida: string, token: string) {
 
   // 2. Expedientes en el SISE.
   while (Date.now() - inicio < PRESUPUESTO_MS && revisados < MAX_POR_LLAMADA) {
-    const { data, error } = await admin.rpc("robot_asuntos_pendientes", { p_corrida: corrida, p_limite: CONCURRENCIA });
+    const { data, error } = await admin.rpc("robot_asuntos_pendientes", { p_corrida: corrida, p_limite: CONCURRENCIA, p_tanda: tanda });
     if (error) { console.error(error); return; }
     if (!data?.length) {
-      console.log(`barrido ${corrida} terminado: ${revisados} asuntos en esta tanda`);
+      console.log(`barrido ${corrida} tanda ${tanda ?? "todas"} terminado: ${revisados} asuntos en esta llamada`);
       // Corrida completa: se avisa lo nuevo. Un fallo al avisar no afecta lo ya guardado.
       try {
         const n = await enviarAlertas(admin);
@@ -130,7 +131,7 @@ async function barridoCompleto(corrida: string, token: string) {
     await fetch(`${SB_URL}/functions/v1/barrido-sise`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-barrido-token": token },
-      body: JSON.stringify({ corrida }),
+      body: JSON.stringify({ corrida, tanda }),
       signal: AbortSignal.timeout(10_000),
     });
   } catch (e) { console.error("no se pudo encadenar el barrido", e); }
@@ -147,9 +148,11 @@ Deno.serve(async (req) => {
     const { data: esperado } = await admin.rpc("robot_token");
     if (!esperado || token !== esperado) return json({ error: "Token inválido" }, 401);
     const corrida = typeof body.corrida === "string" ? body.corrida : new Date().toISOString();
+    // Tanda 0, 1 o 2: un tercio de la cartera. Sin tanda, toda.
+    const tanda = [0, 1, 2].includes(body.tanda) ? body.tanda as number : null;
     // @ts-ignore EdgeRuntime existe en Supabase
-    EdgeRuntime.waitUntil(barridoCompleto(corrida, token));
-    return json({ ok: true, corrida }, 202);
+    EdgeRuntime.waitUntil(barridoCompleto(corrida, token, tanda));
+    return json({ ok: true, corrida, tanda }, 202);
   }
 
   // 2. Revisión inmediata pedida por un usuario
