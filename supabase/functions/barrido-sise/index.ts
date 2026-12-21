@@ -5,6 +5,8 @@
 //     UTC-6): encabezado `x-barrido-token` y {corrida, tanda}. Revisa en el SISE los asuntos
 //     con monitoreo activo de esa tanda. Responde de inmediato y trabaja en segundo
 //     plano; si se le acaba el tiempo, se vuelve a llamar con la misma corrida.
+//   * Desde la API de agentes (función `api`): el mismo token y {modo: "manual", asuntos, folios}.
+//     Consulta esos asuntos o folios en el momento y responde con el resultado.
 //   * Desde la app: `Authorization: Bearer <sesión del usuario>` y {asunto_id}. Revisa ese
 //     asunto en ese momento, solo si el usuario tiene acceso a él. Con {folio_id} consulta
 //     ese folio de presentación.
@@ -147,6 +149,30 @@ Deno.serve(async (req) => {
   if (token) {
     const { data: esperado } = await admin.rpc("robot_token");
     if (!esperado || token !== esperado) return json({ error: "Token inválido" }, 401);
+    // 1a. Consulta manual pedida por la API de agentes: asuntos o folios concretos, en el
+    //     momento, y con respuesta. No más de una llamada del robot (por el tiempo de procesador).
+    if (body.modo === "manual") {
+      const ahora = new Date().toISOString();
+      const ids = (v: unknown, max: number) => (Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === "string"))].slice(0, max) : []) as string[];
+      const folios = [];
+      for (const id of ids(body.folios, 6)) {
+        const { data: f } = await admin.rpc("robot_folios_pendientes", { p_corrida: ahora, p_limite: 1, p_folio: id });
+        if (!f?.length) { folios.push({ folio_id: id, error: "Folio no encontrado" }); continue; }
+        try { folios.push({ folio_id: id, ...(await revisarFolio(f[0] as FolioPendiente)) }); }
+        catch (e) { folios.push({ folio_id: id, error: String((e as Error).message ?? e).slice(0, 300) }); }
+        await new Promise((ok) => setTimeout(ok, PAUSA_FOLIOS_MS));
+      }
+      const asuntos = await enParalelo(ids(body.asuntos, MAX_POR_LLAMADA), CONCURRENCIA, async (id) => {
+        const { data: p } = await admin.rpc("robot_asuntos_pendientes", { p_corrida: ahora, p_limite: 1, p_asunto: id });
+        if (!p?.length) return { asunto_id: id, resultado: "error", error: "Asunto no encontrado" };
+        try {
+          const r = await revisarAsunto(p[0] as Pendiente);
+          return { asunto_id: id, resultado: r.bloqueado ? "bloqueado" : r.resultado === "ok" ? (r.nuevas > 0 && !r.carga_inicial ? "con_novedades" : "sin_cambios") : r.resultado,
+                   nuevas: r.nuevas, carga_inicial: r.carga_inicial, ...(r.error ? { error: r.error } : {}) };
+        } catch (e) { return { asunto_id: id, resultado: "error", error: String((e as Error).message ?? e).slice(0, 300) }; }
+      });
+      return json({ asuntos, folios });
+    }
     const corrida = typeof body.corrida === "string" ? body.corrida : new Date().toISOString();
     // Tanda 0, 1 o 2: un tercio de la cartera. Sin tanda, toda.
     const tanda = [0, 1, 2].includes(body.tanda) ? body.tanda as number : null;

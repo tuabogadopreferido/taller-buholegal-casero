@@ -77,3 +77,19 @@ Deno.test("correo: un solo correo con número de expediente, resumen del robot y
   assert(c.texto.includes("AI 124/2026 · Cliente · amparo laboral") && c.texto.endsWith("https://app.test"));
   assertEquals(textoPublicado(corta), "AUDIENCIA CELEBRADA.");
 });
+
+import { resumirEnCascada } from "../alertas.ts";
+
+Deno.test("resumen en cascada: si falla un modelo sigue el siguiente, y dice cuál respondió", async () => {
+  const llamados: string[] = [];
+  const pedir = (falla: string[]) => (modelo: string, _t: string) => {
+    llamados.push(modelo);
+    return falla.includes(modelo) ? Promise.reject(new Error("429: saturado")) : Promise.resolve(`resumen de ${modelo}`);
+  };
+  assertEquals(await resumirEnCascada("texto", ["a", "b", "c"], pedir([])), { resumen: "resumen de a", modelo: "a" });
+  assertEquals(llamados, ["a"]);                                   // el primero bastó: no se llama a los demás
+  llamados.length = 0;
+  assertEquals(await resumirEnCascada("texto", ["a", "b", "c"], pedir(["a", "b"])), { resumen: "resumen de c", modelo: "c" });
+  assertEquals(llamados, ["a", "b", "c"]);
+  assertEquals(await resumirEnCascada("texto", ["a", "b", "c"], pedir(["a", "b", "c"])), null);
+});

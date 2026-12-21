@@ -8,13 +8,13 @@
 // canal queda pendiente y se reintenta en la corrida siguiente.
 //
 // Correo: además del mensaje, el usuario puede pedir UN correo por corrida (canal 'correo').
-// Lleva, por cada actuación, el resumen que redacta el robot con un modelo de lenguaje y,
+// Lleva, por cada actuación, el resumen que redacta el robot con un modelo de lenguaje gratuito y,
 // debajo, el texto publicado en el SISE. Sale por la API transaccional de Sender. Mensaje y
 // correo son independientes: cada uno se registra y se reintenta por separado.
 //
 // Secretos de la función: KAPSO_API_KEY, KAPSO_PHONE_NUMBER_ID, TELEGRAM_BOT_TOKEN,
 // SENDER_API_TOKEN, ALERTAS_FROM_EMAIL, OPENROUTER_API_KEY y, opcionales, APP_URL y
-// RESUMEN_MODELO. Sin los de un canal, ese canal se omite.
+// RESUMEN_MODELOS. Sin los de un canal, ese canal se omite.
 
 // deno-lint-ignore no-explicit-any
 type Cliente = any;
@@ -158,10 +158,14 @@ export async function enviarTelegram(chatId: string, texto: string): Promise<Env
 // ---------------------------------------------------------------------------
 // Resumen de cada actuación
 // ---------------------------------------------------------------------------
-// Modelo por OpenRouter. Se cambia con el secreto RESUMEN_MODELO (p. ej. anthropic/claude-haiku-5.5,
-// más barato). Los modelos Claude actuales razonan siempre y rechazan `temperature`: no se
-// manda, y max_tokens deja margen para el razonamiento además del resumen.
-const MODELO = () => Deno.env.get("RESUMEN_MODELO") ?? "anthropic/claude-opus-5.5";
+// Modelos gratuitos de OpenRouter, en cascada: si uno falla (saturado, caído o sin respuesta)
+// se intenta el siguiente. Probados con acuerdos reales el 20-dic-2026. Se cambian con el
+// secreto RESUMEN_MODELOS (lista separada por comas). Varios razonan antes de responder:
+// max_tokens deja margen para eso, y no se manda `temperature` (hay modelos que la rechazan).
+const MODELOS = () => (Deno.env.get("RESUMEN_MODELOS") ??
+  "nvidia/nemotron-3.5-super-vl:free,prime-intellect/intellect-4:free,nvidia/nemotron-3.5-lightning:free")
+  .split(",").map((s) => s.trim()).filter(Boolean);
+const ESPERA_POR_MODELO_MS = 25_000;
 const MIN_PARA_RESUMIR = 220;   // un texto más corto ya es su propio resumen
 const INSTRUCCION = `Eres asistente de un despacho de abogados en México. Recibirás el texto de una actuación de un juicio federal publicada en el SISE.
 Resume en una a tres oraciones, en español llano, lo que el órgano jurisdiccional acordó, ordenó o resolvió.
@@ -173,40 +177,60 @@ Responde solo con el resumen, sin encabezados ni viñetas.`;
 /** Texto publicado de la actuación: la síntesis si existe; si no, el renglón de la lista. */
 export const textoPublicado = (a: ActuacionNueva) => (a.sintesis?.trim() || a.titulo || "").replace(/\s+/g, " ").trim();
 
-/** Pide el resumen al modelo. Devuelve null si no hay llave, si falla o si no hace falta. */
-export async function resumir(a: ActuacionNueva): Promise<string | null> {
-  const key = Deno.env.get("OPENROUTER_API_KEY");
-  const texto = textoPublicado(a);
-  if (!key || texto.length < MIN_PARA_RESUMIR) return null;
-  try {
-    const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", "X-Title": "Lawgic Amparo" },
-      body: JSON.stringify({
-        model: MODELO(), max_tokens: 4000, reasoning: { effort: "low", exclude: true },
-        messages: [{ role: "system", content: INSTRUCCION }, { role: "user", content: texto.slice(0, 12_000) }],
-      }),
-      signal: AbortSignal.timeout(30_000),
-    });
-    const j = await r.json().catch(() => ({}));
-    const out = String(j?.choices?.[0]?.message?.content ?? "").replace(/\s+/g, " ").trim();
-    if (!r.ok || !out) { console.warn(`resumen: el modelo respondió ${r.status}: ${JSON.stringify(j).slice(0, 200)}`); return null; }
-    return out;
-  } catch (e) { console.warn("resumen: no se pudo generar", e); return null; }
+type Pedir = (modelo: string, texto: string) => Promise<string>;
+/** Una petición a un modelo. Lanza si el modelo no responde o responde vacío. */
+const pedirAOpenRouter: Pedir = async (modelo, texto) => {
+  const r = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${Deno.env.get("OPENROUTER_API_KEY")}`, "Content-Type": "application/json", "X-Title": "Lawgic Amparo" },
+    body: JSON.stringify({
+      model: modelo, max_tokens: 8000, reasoning: { effort: "low", exclude: true },
+      messages: [{ role: "system", content: INSTRUCCION }, { role: "user", content: texto.slice(0, 12_000) }],
+    }),
+    signal: AbortSignal.timeout(ESPERA_POR_MODELO_MS),
+  });
+  const j = await r.json().catch(() => ({}));
+  const out = String(j?.choices?.[0]?.message?.content ?? "").replace(/\s+/g, " ").trim();
+  if (!r.ok || !out) throw new Error(`${r.status}: ${String(j?.error?.metadata?.raw ?? j?.error?.message ?? "respuesta vacía").slice(0, 160)}`);
+  return out;
+};
+
+/** Recorre la cascada. Devuelve el primer resumen y el modelo que lo dio; null si todos fallan. */
+export async function resumirEnCascada(texto: string, modelos: string[], pedir: Pedir = pedirAOpenRouter): Promise<{ resumen: string; modelo: string } | null> {
+  for (const modelo of modelos) {
+    try { return { resumen: await pedir(modelo, texto), modelo }; }
+    catch (e) { console.warn(`resumen: ${modelo} falló (${String((e as Error).message ?? e).slice(0, 200)}); sigue el siguiente`); }
+  }
+  return null;
 }
 
-/** Completa los resúmenes que falten (de cuatro en cuatro) y los guarda en la base. */
+/** Resumen de una actuación. null si no hay llave, si no hace falta o si toda la cascada falló. */
+export async function resumir(a: ActuacionNueva): Promise<{ resumen: string; modelo: string } | null> {
+  const texto = textoPublicado(a);
+  if (!Deno.env.get("OPENROUTER_API_KEY") || texto.length < MIN_PARA_RESUMIR) return null;
+  return await resumirEnCascada(texto, MODELOS());
+}
+
+const PRESUPUESTO_RESUMENES_MS = 75_000;   // la función entera tiene 150 s
+/** Completa los resúmenes que falten y los guarda en la base. Va de dos en dos, porque los
+ *  modelos gratuitos se saturan con facilidad, y da una segunda vuelta a los que fallaron. */
 async function completarResumenes(admin: Cliente, acts: ActuacionNueva[]) {
-  const faltan = acts.filter((a) => !a.resumen && textoPublicado(a).length >= MIN_PARA_RESUMIR).slice(0, 30);
-  const nuevos: { actuacion_id: string; resumen: string }[] = [];
-  for (let i = 0; i < faltan.length; i += 4) {
-    await Promise.all(faltan.slice(i, i + 4).map(async (a) => {
-      const r = await resumir(a);
-      if (r) { a.resumen = r; nuevos.push({ actuacion_id: a.actuacion_id, resumen: r }); }
-    }));
+  const faltan = () => acts.filter((a) => !a.resumen && textoPublicado(a).length >= MIN_PARA_RESUMIR).slice(0, 30);
+  const porModelo = new Map<string, { actuacion_id: string; resumen: string }[]>();
+  const inicio = Date.now();
+  for (let vuelta = 0; vuelta < 2; vuelta++) {
+    const lote = faltan();
+    for (let i = 0; i < lote.length && Date.now() - inicio < PRESUPUESTO_RESUMENES_MS; i += 2) {
+      await Promise.all(lote.slice(i, i + 2).map(async (a) => {
+        const r = await resumir(a);
+        if (!r) return;
+        a.resumen = r.resumen;
+        porModelo.set(r.modelo, [...(porModelo.get(r.modelo) ?? []), { actuacion_id: a.actuacion_id, resumen: r.resumen }]);
+      }));
+    }
   }
-  if (nuevos.length) {
-    const { error } = await admin.rpc("robot_guardar_resumenes", { p_resumenes: nuevos, p_modelo: MODELO() });
+  for (const [modelo, lote] of porModelo) {
+    const { error } = await admin.rpc("robot_guardar_resumenes", { p_resumenes: lote, p_modelo: modelo });
     if (error) console.error("resumen: no se pudieron guardar", error);
   }
 }

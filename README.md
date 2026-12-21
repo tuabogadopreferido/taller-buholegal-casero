@@ -116,4 +116,31 @@ La cartera se reparte en tres tandas (`asuntos.tanda`: 0, 1 y 2). Cada turno cor
 Además del mensaje, el usuario puede pedir **un correo por corrida** (preferencia con canal `correo`). Por cada actuación lleva el número de expediente, el órgano, la fecha, el **resumen que redacta el robot** y, debajo, el texto publicado en el SISE. Mensaje y correo son independientes: cada uno se registra y se reintenta por separado.
 
 - **Envío:** API transaccional de Sender (`SENDER_API_TOKEN`, `ALERTAS_FROM_EMAIL`).
-- **Resumen:** un modelo Claude por OpenRouter (`OPENROUTER_API_KEY`; modelo en `RESUMEN_MODELO`, por omisión `anthropic/claude-opus-5.5`). Se guarda en `actuaciones.resumen`. Un texto de menos de 220 caracteres es su propio resumen. Si el modelo no responde, el correo sale con el texto publicado y lo dice.
+- **Resumen:** tres modelos gratuitos de OpenRouter en cascada (`OPENROUTER_API_KEY`; lista en `RESUMEN_MODELOS`, por omisión `nvidia/nemotron-3.5-super-vl:free`, `prime-intellect/intellect-4:free` y `nvidia/nemotron-3.5-lightning:free`). Si uno falla se intenta el siguiente, y a los que fallaron en los tres se les da una segunda vuelta. Los modelos gratuitos se saturan a menudo: el 20-dic-2026, de cinco probados, tres respondieron 429. El resumen y el modelo que lo dio se guardan en `actuaciones.resumen` y `resumen_modelo`. Un texto de menos de 220 caracteres es su propio resumen. Si ningún modelo responde, el correo sale con el texto publicado y lo dice.
+
+## API para agentes (20-dic-2026)
+
+Edge Function `api`: `https://<proyecto>.supabase.co/functions/v1/api`. Permite a un agente dar de alta y de baja expedientes y folios, leerlos y pedir una consulta al momento.
+
+- **Llave:** encabezado `x-api-key` (o `Authorization: Bearer`). La base guarda solo la huella SHA-256 (`api_llaves`) y cada llave actúa a nombre de un usuario en un despacho, con sus mismas reglas. Diez llaves inválidas desde una dirección en 15 minutos, o 200 en total, bloquean la comprobación durante ese lapso (`api_intentos`). Una llave se da de alta insertando su huella y se revoca con `activa = false`.
+- **Referencias:** un expediente se nombra por su id o por su número (`1418/2026`); si el número se repite en varios órganos, se acota con `organo_id` o `tipo`. Un folio, por su id o por el folio.
+- **Baja:** archiva y saca del monitoreo; no borra nada. Un alta posterior del mismo expediente o folio lo reactiva.
+- **Fechas:** en hora del centro de México (UTC-6).
+
+| Ruta | Qué hace |
+|---|---|
+| `GET /` | Ayuda con todas las rutas |
+| `GET /estado` | Conteos, reparto por tanda, horario |
+| `GET /organos?q=` | Busca órganos vigentes; da el `organo_id` del alta |
+| `GET /expedientes?estado=&q=` | Lista (`activos`, `archivados`, `todos`) |
+| `GET /expedientes/{ref}?actuaciones=N` | Ficha con sus últimas N actuaciones, síntesis y resumen |
+| `POST /expedientes` | Alta: `{organo_id` u `organo, tipo, numero, nombre, quejoso?}` |
+| `DELETE /expedientes/{ref}` | Baja |
+| `POST /expedientes/revisar` | Consulta el SISE en ese momento: `{expedientes: [ref…]}`, hasta 20 |
+| `GET /folios`, `GET /folios/{ref}` | Lectura |
+| `POST /folios` | Alta: `{folio, nombre, quejoso?}` |
+| `DELETE /folios/{ref}` | Baja |
+| `POST /folios/revisar` | Consulta el portal del PJF en ese momento: `{folios: [ref…]}`, hasta 6 |
+| `GET /novedades?desde=` | Actuaciones detectadas desde una fecha (24 horas por omisión) |
+
+Base: `20261220140000_api.sql` (funciones `api_*`, solo para el rol de servicio). Pruebas: `supabase/tests/api.sql`.
