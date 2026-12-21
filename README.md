@@ -84,3 +84,18 @@ bash supabase/tests/probar.sh
 Monta un PostgreSQL temporal, aplica las migraciones en orden (sin pg_cron, pg_net ni Vault, que solo existen en Supabase) y corre `supabase/tests/folios.sql` (alta, turno, alta automática, reintentos, reglas por fila) y `supabase/tests/organos.sql` (circuitos, nombres únicos, cruce con nombres reales del portal). Falla si alguna comprobación devuelve «f».
 
 Cubren el bloqueo del filtro de seguridad del SISE: esa página llega con HTTP 200 y antes se registraba como «no localizado». Ahora la revisión queda como `error` con `bloqueado: true`, el barrido se pausa sin encadenar otra tanda y el rescate de pg_cron lo retoma a los 15 minutos.
+
+## Alertas (20-dic-2026)
+
+Al terminar cada corrida el robot manda **un mensaje por usuario** con lo nuevo: folios turnados, después sentencias, resoluciones y suspensiones, y al final los demás acuerdos. Código en `supabase/functions/barrido-sise/alertas.ts`; base en `20261220120000_alertas_tipos.sql` y `20261220120100_alertas.sql`.
+
+- **A quién:** al usuario con una preferencia activa en `preferencias_alerta` (eventos `actuacion_nueva`, `sentencia_o_suspension`, `folio_turnado`), sobre los expedientes que puede ver. Su número va en `usuarios.whatsapp` y su chat de Telegram en `usuarios.telegram_chat_id`.
+- **Qué no se avisa:** la carga inicial de un expediente y lo detectado antes de crear la preferencia.
+- **Canal:** WhatsApp por Kapso. WhatsApp solo entrega texto libre si el destinatario escribió a la línea en las últimas 24 horas, y Meta acepta el envío fuera de esa ventana sin marcar error; por eso la ventana se comprueba antes de enviar. Con la ventana cerrada, o si el envío falla, sale por Telegram.
+- **Constancia:** cada intento queda en `notificaciones` (canal, estado, id del proveedor o error). Lo que no salió por ningún canal sigue pendiente; el rescate de cada 15 minutos y la corrida siguiente lo reintentan.
+- **Secretos de la función:** `KAPSO_API_KEY`, `KAPSO_PHONE_NUMBER_ID`, `TELEGRAM_BOT_TOKEN` y `APP_URL` (`supabase secrets set`). Ninguno vive en este repositorio.
+- **Pendiente:** pantalla en la app para que cada usuario configure sus alertas; hoy se dan de alta en la base.
+
+## Tope de asuntos por llamada (20-dic-2026)
+
+El plan gratuito de Supabase corta una Edge Function por tiempo de procesador («CPU Time exceeded») tras unos 35 a 46 expedientes. La corrida terminaba solo gracias al rescate de los 15 minutos. Ahora cada llamada revisa 20 asuntos como máximo (`MAX_POR_LLAMADA`) y encadena la siguiente: 55 expedientes en tres llamadas y 12 segundos, sin corte.

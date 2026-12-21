@@ -16,6 +16,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { leerAsunto, type Pendiente } from "./revision.ts";
 import { consultarFolio } from "./folio.ts";
+import { enviarAlertas } from "./alertas.ts";
 
 const SB_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ??
@@ -24,6 +25,10 @@ const admin = createClient(SB_URL, SERVICE_KEY, { auth: { persistSession: false,
 
 const CONCURRENCIA = 4;          // expedientes consultados a la vez
 const PRESUPUESTO_MS = 55_000;    // amplio margen: una tanda lenta no debe rebasar el límite de 150 s
+// Tope de asuntos por llamada. El plan gratuito corta la función por tiempo de procesador
+// («CPU Time exceeded») tras unos 35 a 46 expedientes, mucho antes del presupuesto de reloj.
+// Con el tope, cada llamada termina a tiempo y encadena la siguiente.
+const MAX_POR_LLAMADA = 20;
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -98,10 +103,18 @@ async function barridoCompleto(corrida: string, token: string) {
   }
 
   // 2. Expedientes en el SISE.
-  while (Date.now() - inicio < PRESUPUESTO_MS) {
+  while (Date.now() - inicio < PRESUPUESTO_MS && revisados < MAX_POR_LLAMADA) {
     const { data, error } = await admin.rpc("robot_asuntos_pendientes", { p_corrida: corrida, p_limite: CONCURRENCIA });
     if (error) { console.error(error); return; }
-    if (!data?.length) { console.log(`barrido ${corrida} terminado: ${revisados} asuntos en esta tanda`); return; }
+    if (!data?.length) {
+      console.log(`barrido ${corrida} terminado: ${revisados} asuntos en esta tanda`);
+      // Corrida completa: se avisa lo nuevo. Un fallo al avisar no afecta lo ya guardado.
+      try {
+        const n = await enviarAlertas(admin);
+        if (n) console.log(`barrido ${corrida}: aviso enviado a ${n} usuario(s)`);
+      } catch (e) { console.error("no se pudieron enviar las alertas", e); }
+      return;
+    }
     const r = await enParalelo(data as Pendiente[], CONCURRENCIA, revisarAsunto);
     revisados += data.length;
     if (r.some((x) => x.bloqueado)) {

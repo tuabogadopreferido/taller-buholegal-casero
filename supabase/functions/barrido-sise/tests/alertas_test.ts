@@ -1,0 +1,57 @@
+// deno test supabase/functions/barrido-sise/tests/
+import { assert, assertEquals } from "jsr:@std/assert@1";
+import { armarMensaje, fechaCorta, horaCorrida, type Pendientes, ultimoEntrante } from "../alertas.ts";
+
+const act = (n: number, destacada = false, exp = "e1") => ({
+  actuacion_id: `a${n}`, expediente_id: exp, nombre_interno: "Cliente · amparo laboral", numero: "124/2026",
+  tipo_asunto: "amparo_indirecto", organo: "Juzg. Séptimo Distrito Trabajo, Zapopan", fecha: "2026-12-16",
+  titulo: destacada ? "La Justicia de la Unión ampara y protege" : `Acuerdo de trámite número ${n}`, destacada,
+});
+const base: Pendientes = { usuario_id: "u", nombre: "Ana", whatsapp: "+520000000001", telegram_chat_id: "1", canales: ["whatsapp"], actuaciones: [], folios: [] };
+const AHORA = new Date("2026-12-21T01:00:30Z");   // 20-dic 19:00 en UTC-6
+
+Deno.test("fechas en UTC-6 y en formato corto", () => {
+  assertEquals(horaCorrida(AHORA), "20-dic 19:00");
+  assertEquals(horaCorrida(new Date("2026-01-01T05:59:00Z")), "31-dic 23:59");
+  assertEquals(fechaCorta("2026-12-16"), "16-dic");
+});
+
+Deno.test("mensaje: la sentencia va antes que los acuerdos y cuenta expedientes", () => {
+  const m = armarMensaje({ ...base, actuaciones: [act(1, true), act(2), act(3, false, "e2")] }, AHORA, "https://app.test");
+  const l = m.split("\n");
+  assertEquals(l[0], "*Lawgic Amparo* · 20-dic 19:00");
+  assertEquals(l[1], "3 actuaciones nuevas en 2 expedientes");
+  assert(m.indexOf("*Sentencias, resoluciones y suspensiones*") < m.indexOf("*Otros acuerdos*"));
+  assert(m.includes("• AI 124/2026 · Cliente · amparo laboral (Juzg. Séptimo Distrito Trabajo, Zapopan)\n  16-dic: La Justicia de la Unión ampara y protege"));
+  assertEquals(l.at(-1), "https://app.test");
+});
+
+Deno.test("mensaje: folio turnado, singular y sin marcado para Telegram", () => {
+  const folio = { folio_id: "f", folio: "10000003/2026", nombre_interno: "Demanda nueva", organo_nombre: "Juzgado Primero de Distrito en el Estado de Hidalgo",
+    tipo_asunto_pjf: "Amparo Indirecto", numero_expediente: "77/2026", en_monitoreo: true, pendiente_de: null };
+  const m = armarMensaje({ ...base, actuaciones: [act(1)], folios: [folio] }, AHORA, "https://app.test", false);
+  assert(!m.includes("*"));
+  assert(m.includes("1 actuación nueva en 1 expediente y 1 folio turnado"));
+  assert(m.includes("• Folio 10000003/2026 · Demanda nueva\n  Juzgado Primero de Distrito en el Estado de Hidalgo, expediente 77/2026. Ya está en monitoreo."));
+  assert(m.indexOf("Folios turnados") < m.indexOf("Acuerdos"));
+  const falta = armarMensaje({ ...base, folios: [{ ...folio, en_monitoreo: false, pendiente_de: "el órgano no está en el catálogo" }] }, AHORA, "x");
+  assert(falta.includes("Falta completar el alta (el órgano no está en el catálogo)."));
+});
+
+Deno.test("mensaje: se corta por cantidad o por tamaño, avisa cuántos faltan y cabe en WhatsApp", () => {
+  const muchas = Array.from({ length: 45 }, (_, i) => ({ ...act(i), titulo: "x".repeat(400) }));
+  const m = armarMensaje({ ...base, actuaciones: muchas }, AHORA, "https://app.test");
+  const puestos = m.split("\n").filter((x) => x.startsWith("• ")).length;
+  assert(puestos >= 10 && puestos < 20, `puso ${puestos}`);          // con títulos largos manda el tamaño
+  assert(m.includes(`Hay ${45 - puestos} más en la app.`));
+  assert(m.length <= 4096, `mide ${m.length}`);
+  const cortas = armarMensaje({ ...base, actuaciones: Array.from({ length: 45 }, (_, i) => act(i)) }, AHORA, "https://app.test");
+  assertEquals(cortas.split("\n").filter((x) => x.startsWith("• ")).length, 20);   // con títulos cortos manda la cantidad
+  assert(cortas.includes("Hay 25 más en la app."));
+});
+
+Deno.test("ventana de WhatsApp: toma el entrante más reciente del número, con o sin signos", () => {
+  const msgs = [{ from: "520000000002", timestamp: "900" }, { from: "520000000001", timestamp: "500" }, { from: "520000000001", timestamp: "700" }];
+  assertEquals(ultimoEntrante(msgs, "+52 000 000 0001"), 700);
+  assertEquals(ultimoEntrante(msgs, "+520000000009"), 0);
+});
